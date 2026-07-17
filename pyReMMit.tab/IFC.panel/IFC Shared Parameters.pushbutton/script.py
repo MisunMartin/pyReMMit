@@ -137,6 +137,9 @@ def add_shared_parameters(shared_params_file, target_params, binding_type):
         TaskDialog.Show("Error", "Shared parameters file not found:\n" + full_path)
         return
 
+    # --- STORE THE ORIGINAL SHARED PARAMETER FILE PATH ---
+    original_shared_params_path = app.SharedParametersFilename
+
     transaction = Transaction(doc, "Add/Update Shared Parameters")
     transaction.Start()
 
@@ -219,7 +222,13 @@ def add_shared_parameters(shared_params_file, target_params, binding_type):
     except Exception as e:
         transaction.RollBack()
         TaskDialog.Show("Error", "An error occurred: " + str(e))
-
+   
+    finally:
+        # --- REVERT TO ORIGINAL SHARED PARAMETER FILE ---
+        if original_shared_params_path:
+            app.SharedParametersFilename = original_shared_params_path
+        else:
+            app.SharedParametersFilename = ""
 
 # ---------------------------------------
 # Main selection dialog
