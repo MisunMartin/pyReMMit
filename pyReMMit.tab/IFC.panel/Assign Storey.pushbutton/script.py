@@ -1,51 +1,94 @@
-from pyrevit import revit, DB
+import os
+import sys
+
+from pyrevit import revit, DB, forms
+
+try:
+    import remmit_safe_edit as safe
+except ImportError:  # extension lib folder is not on sys.path
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'lib'))
+    import remmit_safe_edit as safe
+
+PARAM_NAME = "IfcSpatialContainer"
+TITLE = "Map Level to IfcSpatialContainer"
 
 doc = revit.doc
-selection = revit.uidoc.Selection.GetElementIds()
 
-if not selection:
-    print("Please select elements before running the script.")
-else:
-    with revit.Transaction("Map Level to IfcSpatialContainer"):
-        updated_count = 0
-        
-        for el_id in selection:
-            element = doc.GetElement(el_id)
-            
-            # Skip if the selection accidentally includes a Type instead of an Instance
-            if isinstance(element, DB.ElementType):
-                continue
-            
-            level_name = None
-            
-            # 1. Check if the element is hosted (e.g., Railing on a Stair)
-            if hasattr(element, "HostId") and element.HostId != DB.ElementId.InvalidElementId:
-                host = doc.GetElement(element.HostId)
-                if host:
-                    # Look for the Base Level parameter on the host
-                    base_level_param = host.get_Parameter(DB.BuiltInParameter.STAIRS_BASE_LEVEL_PARAM)
-                    if base_level_param and base_level_param.HasValue:
-                        level = doc.GetElement(base_level_param.AsElementId())
-                        if level:
-                            level_name = level.Name
-                    
-                    # Fallback to the host's direct LevelId if Base Level parameter doesn't exist
-                    elif hasattr(host, "LevelId") and host.LevelId != DB.ElementId.InvalidElementId:
-                        level = doc.GetElement(host.LevelId)
-                        if level:
-                            level_name = level.Name
 
-            # 2. Fallback to the element's own LevelId (for non-hosted elements)
-            if not level_name and hasattr(element, "LevelId") and element.LevelId != DB.ElementId.InvalidElementId:
-                level = doc.GetElement(element.LevelId)
+def resolve_level_name(element):
+    """Level name of the element: host Base Level / Level, otherwise own LevelId."""
+    level_name = None
+
+    # 1. Check if the element is hosted (e.g., Railing on a Stair)
+    if hasattr(element, "HostId") and element.HostId != DB.ElementId.InvalidElementId:
+        host = doc.GetElement(element.HostId)
+        if host:
+            # Look for the Base Level parameter on the host
+            base_level_param = host.get_Parameter(DB.BuiltInParameter.STAIRS_BASE_LEVEL_PARAM)
+            if base_level_param and base_level_param.HasValue:
+                level = doc.GetElement(base_level_param.AsElementId())
                 if level:
                     level_name = level.Name
-            
-            # 3. Write the resolved level name to IfcSpatialContainer
-            if level_name:
-                param = element.LookupParameter("IfcSpatialContainer")
-                if param and not param.IsReadOnly:
-                    param.Set(level_name)
-                    updated_count += 1
-                        
-        print("Successfully updated IfcSpatialContainer for {} elements.".format(updated_count))
+
+            # Fallback to the host's direct LevelId if Base Level parameter doesn't exist
+            elif hasattr(host, "LevelId") and host.LevelId != DB.ElementId.InvalidElementId:
+                level = doc.GetElement(host.LevelId)
+                if level:
+                    level_name = level.Name
+
+    # 2. Fallback to the element's own LevelId (for non-hosted elements)
+    if not level_name and hasattr(element, "LevelId") and element.LevelId != DB.ElementId.InvalidElementId:
+        level = doc.GetElement(element.LevelId)
+        if level:
+            level_name = level.Name
+
+    return level_name
+
+
+def category_name(element):
+    category = element.Category
+    return category.Name if category is not None else ""
+
+
+def main():
+    selection = revit.uidoc.Selection.GetElementIds()
+
+    if not selection:
+        print("Please select elements before running the script.")
+        return
+
+    plan = safe.WritePlan(PARAM_NAME)
+    for el_id in selection:
+        element = doc.GetElement(el_id)
+        eid = safe.id_value(el_id)
+
+        if element is None:
+            plan.skip(eid, "element not found")
+            continue
+        if isinstance(element, DB.ElementType):
+            plan.skip(eid, "element type, not an instance")
+            continue
+
+        level_name = resolve_level_name(element)
+        if not level_name:
+            plan.skip(eid, "no level found (no level and no host level)")
+            continue
+
+        safe.plan_value(DB, doc, plan, element, category_name(element),
+                        element.LookupParameter(PARAM_NAME), level_name)
+
+    tx, cancelled = safe.execute_plans(
+        DB, doc, [plan], TITLE,
+        confirm=lambda text: forms.alert(text, title=TITLE, yes=True, no=True),
+        show=print_line)
+
+    for line in safe.plans_report_lines([plan], tx, cancelled):
+        print_line(line)
+
+
+def print_line(line):
+    print(line)
+
+
+if __name__ == "__main__":
+    main()

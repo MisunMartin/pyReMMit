@@ -1,0 +1,495 @@
+# -*- coding: utf-8 -*-
+"""Tests of the button scripts with a fake Revit (tests/fake_revit.py), CPython 3.
+
+Run from the repository root:
+    python -B -m unittest discover -s tests -v
+
+BUTTONS_ROOT=<folder> runs the same tests against another copy of the
+extension (e.g. the original code before the fix).
+"""
+import glob
+import os
+import re
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import fake_revit as fr  # noqa: E402
+
+ROOT = os.environ.get("BUTTONS_ROOT") or os.path.dirname(HERE)
+TAB = glob.glob(os.path.join(ROOT, "*.tab"))[0]
+LIB = os.path.join(ROOT, "lib")
+BIP = fr.BuiltInParameter
+
+
+def button(*parts):
+    return os.path.join(TAB, *(parts + ("script.py",)))
+
+
+FLOORS = button("Change Level.panel", "ChangeLevel.stack", "Floors Level.pushbutton")
+CEILINGS = button("Change Level.panel", "ChangeLevel.stack", "Ceilings Level.pushbutton")
+ROOFS = button("Change Level.panel", "ChangeLevel.stack", "Roofs Level.pushbutton")
+STAIRS = button("Change Level.panel", "ChangeLevel2.stack", "Stairs Level.pushbutton")
+WALLS = button("Change Level.panel", "ChangeLevel2.stack", "Walls Level.pushbutton")
+ASSIGN_STOREY = button("IFC.panel", "Assign Storey.pushbutton")
+STAIR_RUNS = button("IFC.panel", "Level Stair Runs & Landings.pushbutton")
+SHARED_PARAMS = button("IFC.panel", "IFC Shared Parameters.pushbutton")
+
+
+def run(world, path):
+    if not os.path.isfile(path):
+        raise unittest.SkipTest("button is not in this repository: " + os.path.relpath(path, ROOT))
+    return world.run(path, LIB)
+
+
+def alert_text(world):
+    return "\n".join(msg for _title, msg in world.forms.alerts)
+
+
+# ---------------------------------------------------------------------------
+# Change Level (PY-02, PY-05, PY-04)
+# ---------------------------------------------------------------------------
+
+class LevelButton(object):
+    def __init__(self, name, path, cls, category, level_bip, offset_bip, top=None, top_option=None):
+        self.name = name
+        self.path = path
+        self.cls = cls
+        self.category = category
+        self.level_bip = getattr(BIP, level_bip)
+        self.offset_bip = getattr(BIP, offset_bip)
+        self.top = (getattr(BIP, top[0]), getattr(BIP, top[1])) if top else None
+        self.top_option = top_option  # (do not change, change)
+
+
+LEVEL_BUTTONS = [
+    LevelButton("floors", FLOORS, fr.Floor, "Floors", "LEVEL_PARAM", "FLOOR_HEIGHTABOVELEVEL_PARAM"),
+    LevelButton("ceilings", CEILINGS, fr.Ceiling, "Ceilings", "LEVEL_PARAM", "CEILING_HEIGHTABOVELEVEL_PARAM"),
+    LevelButton("roofs", ROOFS, fr.RoofBase, "Roofs", "ROOF_BASE_LEVEL_PARAM", "ROOF_LEVEL_OFFSET_PARAM"),
+    LevelButton("walls", WALLS, fr.Wall, "Walls", "WALL_BASE_CONSTRAINT", "WALL_BASE_OFFSET",
+                top=("WALL_HEIGHT_TYPE", "WALL_TOP_OFFSET"),
+                top_option=("Do not change top constraint", "Change top constraint")),
+    LevelButton("stairs", STAIRS, fr.Stairs, "Stairs", "STAIRS_BASE_LEVEL_PARAM", "STAIRS_BASE_OFFSET",
+                top=("STAIRS_TOP_LEVEL_PARAM", "STAIRS_TOP_OFFSET"),
+                top_option=("Do not change Top Level", "Change Top Level")),
+]
+
+
+def abs_elevation(world, element, level_bip, offset_bip):
+    level = world.doc.GetElement(element.get_Parameter(level_bip).AsElementId())
+    return level.ProjectElevation + element.get_Parameter(offset_bip).AsDouble()
+
+
+def make_level_element(world, cfg, level, offset, top_level=None, top_offset=0.0, geometry="params"):
+    doc = world.doc
+    element = cfg.cls(doc, cfg.name, category=world.categories[cfg.category])
+    element.add_param(fr.Parameter(doc, str(cfg.level_bip), level.Id), cfg.level_bip)
+    element.add_param(fr.Parameter(doc, str(cfg.offset_bip), offset), cfg.offset_bip)
+    element.level_bip = cfg.level_bip
+    if cfg.top:
+        element.add_param(fr.Parameter(doc, str(cfg.top[0]), top_level.Id if top_level else None), cfg.top[0])
+        element.add_param(fr.Parameter(doc, str(cfg.top[1]), top_offset), cfg.top[1])
+
+    def bbox(el):
+        if geometry == "level_only":  # geometry follows the level but not the offset
+            base_level = doc.GetElement(el.get_Parameter(cfg.level_bip).AsElementId())
+            z = base_level.ProjectElevation
+        else:
+            z = abs_elevation(world, el, cfg.level_bip, cfg.offset_bip)
+        return fr.BoundingBoxXYZ(z, z + 0.5)
+    element.bbox_fn = bbox
+    return element
+
+
+def level_world(cfg):
+    world = fr.World()
+    world.category(cfg.category)
+    # 1NP: Elevation Base = Survey Point (Elevation 150.0 = height above sea level), ProjectElevation 0.0
+    # 2NP: Elevation Base = Project Base Point, 3.0 above the project origin
+    l1 = world.level("1NP", elevation=150.0, project_elevation=0.0)
+    l2 = world.level("2NP", elevation=3.0, project_elevation=3.0)
+    return world, l1, l2
+
+
+def choose(world, cfg, level_name, change_top=None):
+    world.forms.choices = [level_name]
+    if cfg.top_option:
+        world.forms.choices.append(cfg.top_option[1] if change_top else cfg.top_option[0])
+        if change_top:
+            world.forms.choices.append(change_top)
+
+
+class ChangeLevelTests(unittest.TestCase):
+
+    def each(self, check, with_top=False):
+        """Run check(cfg) for every Change Level button (sub-test per button)."""
+        ran = 0
+        for cfg in LEVEL_BUTTONS:
+            if not os.path.isfile(cfg.path) or (with_top and not cfg.top):
+                continue
+            ran += 1
+            with self.subTest(button=cfg.name):
+                check(cfg)
+        if not ran:
+            raise unittest.SkipTest("no Change Level buttons")
+
+    def test_py02_offset_uses_project_elevation(self):
+        """Level with Elevation Base = Survey Point: the element must not move by the
+        difference of the origins (150 m in the test)."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            element = make_level_element(world, cfg, l1, 0.5, top_level=l2, top_offset=0.2)
+            world.select(element)
+            choose(world, cfg, "2NP")
+            run(world, cfg.path)
+            self.assertEqual(element.get_Parameter(cfg.level_bip).AsElementId(), l2.Id)
+            self.assertAlmostEqual(element.get_Parameter(cfg.offset_bip).AsDouble(), -2.5)
+            self.assertAlmostEqual(abs_elevation(world, element, cfg.level_bip, cfg.offset_bip), 0.5)
+        self.each(check)
+
+    def test_py02_levels_sorted_by_project_elevation(self):
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            element = make_level_element(world, cfg, l1, 0.0, top_level=l2)
+            world.select(element)
+            choose(world, cfg, "2NP")
+            run(world, cfg.path)
+            self.assertEqual(world.forms.asked[0][0], ["2NP", "1NP"])
+        self.each(check)
+
+    def test_py05_failed_offset_rolls_back_element(self):
+        """Revit refuses the offset: the element keeps level and offset (no move) and is reported."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            element = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            element.get_Parameter(cfg.offset_bip).accept = False
+            world.select(element)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            self.assertEqual(element.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertAlmostEqual(element.get_Parameter(cfg.offset_bip).AsDouble(), 0.5)
+            self.assertIn(str(element.Id.Value), out)
+            self.assertIn("could NOT be changed", alert_text(world))
+        self.each(check)
+
+    def test_py05_element_that_would_move_is_rolled_back(self):
+        """Geometry does not follow the offset (e.g. attached base): the change is rolled back."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            element = make_level_element(world, cfg, l1, 0.5, top_level=l2, geometry="level_only")
+            world.select(element)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            self.assertEqual(element.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertIn("would move", out)
+            self.assertIn(str(element.Id.Value), out)
+        self.each(check)
+
+    def test_py05_one_subtransaction_per_element(self):
+        """Top offset refused: the base change of the same element is rolled back too."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            l3 = world.level("3NP", elevation=6.0, project_elevation=6.0)
+            element = make_level_element(world, cfg, l1, 0.5, top_level=l2, top_offset=0.2)
+            element.get_Parameter(cfg.top[1]).accept = False
+            world.select(element)
+            choose(world, cfg, "2NP", change_top=l3.Name)
+            out = run(world, cfg.path)
+            self.assertEqual(element.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertAlmostEqual(element.get_Parameter(cfg.offset_bip).AsDouble(), 0.5)
+            self.assertEqual(element.get_Parameter(cfg.top[0]).AsElementId(), l2.Id)
+            self.assertAlmostEqual(element.get_Parameter(cfg.top[1]).AsDouble(), 0.2)
+            self.assertIn("element rolled back", out)
+            self.assertIn(str(element.Id.Value), out)
+        self.each(check, with_top=True)
+
+    def test_py04_commit_rolled_back_reports_nothing_changed(self):
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            element = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            world.select(element)
+            world.fail_next_commit(ids=[element.Id.Value])
+            choose(world, cfg, "2NP")
+            run(world, cfg.path)
+            text = alert_text(world)
+            self.assertIn("NOTHING WAS CHANGED", text)
+            self.assertNotIn("changed to", text)
+            self.assertEqual(element.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+        self.each(check)
+
+    def test_py04_borrowed_and_grouped_elements_listed_with_reason(self):
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            free = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            borrowed = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            grouped = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            grouped.GroupId = fr.ElementId(777)
+            world.borrow(borrowed, "user2")
+            world.select(free, borrowed, grouped)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            self.assertEqual(free.get_Parameter(cfg.level_bip).AsElementId(), l2.Id)
+            self.assertEqual(borrowed.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertEqual(grouped.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertRegex(out, r"borrowed by another user \(user2\).*{}".format(borrowed.Id.Value))
+            self.assertRegex(out, r"member of group ID 777.*{}".format(grouped.Id.Value))
+        self.each(check)
+
+    def test_top_constraint_keeps_absolute_elevation(self):
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            l3 = world.level("3NP", elevation=6.0, project_elevation=6.0)
+            element = make_level_element(world, cfg, l1, 0.0, top_level=l1, top_offset=2.8)
+            world.select(element)
+            choose(world, cfg, "1NP", change_top="3NP")
+            run(world, cfg.path)
+            self.assertEqual(element.get_Parameter(cfg.top[0]).AsElementId(), l3.Id)
+            self.assertAlmostEqual(abs_elevation(world, element, cfg.top[0], cfg.top[1]), 2.8)
+        self.each(check, with_top=True)
+
+    def test_unconnected_top_is_not_reported_as_set(self):
+        """PY-13: walls without top level were reported as 'set to Unconnected'."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            element = make_level_element(world, cfg, l1, 0.0, top_level=None)
+            world.select(element)
+            choose(world, cfg, "2NP", change_top="2NP")
+            run(world, cfg.path)
+            text = alert_text(world)
+            self.assertNotIn("were set to", text)
+            self.assertIn("have no", text)
+        self.each(check, with_top=True)
+
+
+# ---------------------------------------------------------------------------
+# Assign Storey and Level Stair Runs (PY-07, PY-04)
+# ---------------------------------------------------------------------------
+
+def storey_world():
+    world = fr.World()
+    walls = world.category("Walls")
+    level = world.level("1NP", 0.0)
+    manual = fr.Wall(world.doc, "manual", category=walls)
+    manual._level_id = level.Id
+    manual.add_param(fr.Parameter(world.doc, "IfcSpatialContainer", "IFCSITE"))
+    empty = fr.Wall(world.doc, "empty", category=walls)
+    empty._level_id = level.Id
+    empty.add_param(fr.Parameter(world.doc, "IfcSpatialContainer", None))
+    no_level = fr.Wall(world.doc, "no level", category=walls)
+    no_level.add_param(fr.Parameter(world.doc, "IfcSpatialContainer", None))
+    a_type = fr.ElementType(world.doc, "type", category=walls)
+    world.select(manual, empty, no_level, a_type)
+    return world, manual, empty, no_level, a_type
+
+
+class AssignStoreyTests(unittest.TestCase):
+
+    def test_py07_overwrite_needs_confirmation(self):
+        world, manual, empty, no_level, a_type = storey_world()
+        world.forms.answers = [False]
+        out = run(world, ASSIGN_STOREY)
+        self.assertEqual(manual.LookupParameter("IfcSpatialContainer").AsString(), "IFCSITE")
+        self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
+        self.assertIn("IFCSITE", alert_text(world))
+        self.assertIn("CANCELLED", out)
+
+    def test_py07_overwritten_and_skipped_values_listed(self):
+        world, manual, empty, no_level, a_type = storey_world()
+        world.forms.answers = [True]
+        out = run(world, ASSIGN_STOREY)
+        self.assertEqual(manual.LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+        self.assertEqual(empty.LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+        self.assertRegex(out, r"'IFCSITE' -> '1NP': IDs {}".format(manual.Id.Value))
+        self.assertRegex(out, r"no level found.*{}".format(no_level.Id.Value))
+        self.assertRegex(out, r"element type.*{}".format(a_type.Id.Value))
+
+    def test_py04_failed_commit_is_not_reported_as_success(self):
+        world, manual, empty, no_level, a_type = storey_world()
+        world.fail_next_commit(ids=[empty.Id.Value])
+        out = run(world, ASSIGN_STOREY)
+        self.assertIn("NOTHING WAS CHANGED", out)
+        self.assertNotIn("Successfully", out)
+        self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
+
+    def test_py04_borrowed_element_listed(self):
+        world, manual, empty, no_level, a_type = storey_world()
+        world.borrow(empty, "user3")
+        out = run(world, ASSIGN_STOREY)
+        self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
+        self.assertRegex(out, r"borrowed by another user \(user3\).*{}".format(empty.Id.Value))
+
+
+def stairs_world():
+    world = fr.World()
+    stairs_cat = world.category("Stairs")
+    runs_cat = world.category("StairsRuns")
+    level = world.level("1NP", 0.0)
+    stair = fr.Stairs(world.doc, "stair", category=stairs_cat)
+    stair.add_param(fr.Parameter(world.doc, "Base Level", level.Id), BIP.STAIRS_BASE_LEVEL_PARAM)
+    run_old = fr.Element(world.doc, "run", category=runs_cat)
+    run_old.add_param(fr.Parameter(world.doc, "IfcSpatialContainer", "OLD"))
+    landing = fr.Element(world.doc, "landing", category=runs_cat)  # no parameter
+    stair.runs = [run_old.Id]
+    stair.landings = [landing.Id]
+    lonely = fr.Stairs(world.doc, "no base", category=stairs_cat)
+    return world, run_old, landing, lonely
+
+
+class StairRunsTests(unittest.TestCase):
+
+    def test_py07_skipped_components_and_overwrites_listed(self):
+        world, run_old, landing, lonely = stairs_world()
+        world.forms.answers = [True]
+        out = run(world, STAIR_RUNS)
+        self.assertEqual(run_old.LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+        self.assertIn("OLD", alert_text(world))
+        self.assertRegex(out, r"'OLD' -> '1NP': IDs {}".format(run_old.Id.Value))
+        self.assertRegex(out, r"no IfcSpatialContainer parameter.*{}".format(landing.Id.Value))
+        self.assertRegex(out, r"no Base Level.*{}".format(lonely.Id.Value))
+
+    def test_py07_declined_overwrite_changes_nothing(self):
+        world, run_old, landing, lonely = stairs_world()
+        world.forms.answers = [False]
+        run(world, STAIR_RUNS)
+        self.assertEqual(run_old.LookupParameter("IfcSpatialContainer").AsString(), "OLD")
+
+    def test_py04_failed_commit(self):
+        world, run_old, landing, lonely = stairs_world()
+        world.fail_next_commit()
+        out = run(world, STAIR_RUNS)
+        self.assertIn("NOTHING WAS CHANGED", out)
+        self.assertNotIn("Successfully", out)
+        self.assertEqual(run_old.LookupParameter("IfcSpatialContainer").AsString(), "OLD")
+
+
+# ---------------------------------------------------------------------------
+# IFC Shared Parameters (PY-01, PY-04)
+# ---------------------------------------------------------------------------
+
+def shared_world():
+    world = fr.World()
+    doc = world.doc
+    walls = world.category("Walls")
+    doors = world.category("Doors")
+    world.category("Toposolid")
+    rebar = world.category("Rebar")
+    world.app.definition_names = ["IfcName", "IfcDescription", "IfcSpatialContainer",
+                                  "IfcName[Type]", "IfcDescription[Type]", "IfcElementType[Type]",
+                                  "IfcTag", "IfcObjectType", "IfcTag[Type]"]
+    category_set = fr.CategorySet()
+    for category in (walls, rebar):
+        category_set.Insert(category)
+    doc.ParameterBindings.bind_initial("IfcName", fr.InstanceBinding(category_set))
+    wall = fr.Wall(doc, "wall", category=walls)
+    wall.add_param(fr.Parameter(doc, "IfcName", "W"))
+    bar = fr.Element(doc, "bar", category=rebar)
+    bar.add_param(fr.Parameter(doc, "IfcName", "R"))
+    world.task_dialog_result = fr.TaskDialogResult.CommandLink1  # instance parameters
+    return world, wall, bar, doors
+
+
+def bound_names(world, name):
+    binding = world.doc.ParameterBindings.get_Item(fr.ExternalDefinition(name))
+    return sorted(c.Name for c in binding.Categories) if binding else []
+
+
+class SharedParametersTests(unittest.TestCase):
+
+    def test_py01_existing_categories_and_values_kept(self):
+        world, wall, bar, doors = shared_world()
+        out = run(world, SHARED_PARAMS)
+        self.assertEqual(bound_names(world, "IfcName"), ["Doors", "Rebar", "Toposolid", "Walls"])
+        self.assertEqual(bar.LookupParameter("IfcName").AsString(), "R")
+        self.assertEqual(wall.LookupParameter("IfcName").AsString(), "W")
+        self.assertNotIn(("Remove", "IfcName"), world.doc.ParameterBindings.calls)
+        self.assertIn("added categories: Doors, Toposolid", out)
+        self.assertEqual(bound_names(world, "IfcTag"), ["Doors", "Toposolid", "Walls"])
+
+    def test_py01_failed_insert_is_reported(self):
+        world, wall, bar, doors = shared_world()
+        world.doc.ParameterBindings.insert_result = False
+        out = run(world, SHARED_PARAMS)
+        self.assertIn("FAILED 'IfcDescription'", out)
+        self.assertEqual(bound_names(world, "IfcDescription"), [])
+
+    def test_py01_other_binding_kind_not_changed(self):
+        world, wall, bar, doors = shared_world()
+        category_set = fr.CategorySet()
+        category_set.Insert(world.categories["Walls"])
+        world.doc.ParameterBindings.bind_initial("IfcSpatialContainer", fr.TypeBinding(category_set))
+        out = run(world, SHARED_PARAMS)
+        self.assertIn("NOT CHANGED 'IfcSpatialContainer'", out)
+        self.assertIsInstance(world.doc.ParameterBindings.get_Item(fr.ExternalDefinition("IfcSpatialContainer")),
+                              fr.TypeBinding)
+
+    def test_py04_failed_commit(self):
+        world, wall, bar, doors = shared_world()
+        world.fail_next_commit()
+        out = run(world, SHARED_PARAMS)
+        self.assertIn("NOTHING WAS CHANGED", out)
+        self.assertEqual(bound_names(world, "IfcName"), ["Rebar", "Walls"])
+        self.assertEqual(world.app.SharedParametersFilename, "C:/original/shared.txt")
+
+
+# ---------------------------------------------------------------------------
+# Library and fallback import
+# ---------------------------------------------------------------------------
+
+class LibraryTests(unittest.TestCase):
+
+    def lib(self):
+        modules = glob.glob(os.path.join(LIB, "*_safe_edit.py"))
+        if not modules:
+            self.fail("lib/*_safe_edit.py is missing")
+        sys.path.insert(0, LIB)
+        try:
+            return __import__(os.path.splitext(os.path.basename(modules[0]))[0])
+        finally:
+            sys.path.remove(LIB)
+
+    def test_plan_binding_never_removes(self):
+        safe = self.lib()
+        self.assertEqual(safe.plan_binding(None, "instance", [], [1, 2]), ("insert", [1, 2]))
+        self.assertEqual(safe.plan_binding("instance", "instance", [1, 9], [1, 2]), ("reinsert", [2]))
+        self.assertEqual(safe.plan_binding("instance", "instance", [1, 2, 9], [1, 2]), ("keep", []))
+        self.assertEqual(safe.plan_binding("type", "instance", [1], [1, 2]), ("kind_conflict", []))
+
+    def test_offset_for_level(self):
+        safe = self.lib()
+        self.assertAlmostEqual(safe.offset_for_level(0.0, 0.5, 3.0), -2.5)
+
+    def test_tx_outcome(self):
+        safe = self.lib()
+        self.assertEqual(safe.tx_outcome(fr.TransactionStatus.Committed), "committed")
+        self.assertEqual(safe.tx_outcome(fr.TransactionStatus.RolledBack), "failed")
+        self.assertEqual(safe.tx_outcome(fr.TransactionStatus.Pending), "pending")
+        self.assertEqual(safe.tx_outcome(None), "failed")
+
+    def test_classify_change(self):
+        safe = self.lib()
+        self.assertEqual(safe.classify_change(None, "A"), "fill")
+        self.assertEqual(safe.classify_change("A", "A"), "same")
+        self.assertEqual(safe.classify_change("IFCSITE", "1NP"), "overwrite")
+
+    def test_fallback_import_path_points_to_lib(self):
+        """Every script that imports the library finds it also without pyRevit's lib path."""
+        pattern = re.compile(r"sys\.path\.append\(os\.path\.join\(os\.path\.dirname\(os\.path\.abspath\(__file__\)\),"
+                             r"((?:\s*'\.\.',)+)\s*'lib'\)\)")
+        found = 0
+        for path in glob.glob(os.path.join(TAB, "**", "script.py"), recursive=True):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            if "_safe_edit" not in text:
+                continue
+            found += 1
+            match = pattern.search(text)
+            self.assertIsNotNone(match, path)
+            ups = match.group(1).count("'..'")
+            lib_dir = os.path.normpath(os.path.join(os.path.dirname(path), *([".."] * ups + ["lib"])))
+            self.assertEqual(lib_dir, os.path.normpath(LIB), path)
+        self.assertGreater(found, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
