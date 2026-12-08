@@ -3,176 +3,91 @@
 __title__ = 'Change Stair Level'
 __author__ = 'MM'
 
-import clr
-from Autodesk.Revit.DB import *
-from pyrevit import forms
+import os
+import sys
 from collections import Counter
+
+from Autodesk.Revit.DB import *
+from pyrevit import DB, forms, script
+
+try:
+    import remmit_safe_edit as safe
+except ImportError:  # extension lib folder is not on sys.path
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'lib'))
+    import remmit_safe_edit as safe
 
 # Get current document, application and selection
 doc = __revit__.ActiveUIDocument.Document
 uidoc = __revit__.ActiveUIDocument
 
+TITLE = "Change Stair Level"
+KIND = "stairs"
+BASE_LEVEL_BIP = BuiltInParameter.STAIRS_BASE_LEVEL_PARAM
+BASE_OFFSET_BIP = BuiltInParameter.STAIRS_BASE_OFFSET
+TOP_LEVEL_BIP = BuiltInParameter.STAIRS_TOP_LEVEL_PARAM
+TOP_OFFSET_BIP = BuiltInParameter.STAIRS_TOP_OFFSET
+
+
 def get_levels():
-    """Get all levels in the current document sorted from highest to lowest."""
-    levels = FilteredElementCollector(doc).OfClass(Level).ToElements()
-    return sorted(levels, key=lambda x: x.Elevation, reverse=True)
+    """All levels sorted from highest to lowest (Level.ProjectElevation)."""
+    return safe.sort_levels(FilteredElementCollector(doc).OfClass(Level).ToElements())
+
 
 def get_selected_stairs():
-    """Get selected stair elements from current selection."""
-    selection = uidoc.Selection.GetElementIds()
-    # Use category ID to identify stairs instead of class name
-    stairs_category_id = ElementId(BuiltInCategory.OST_Stairs)
-    return [doc.GetElement(elid) for elid in selection 
-            if doc.GetElement(elid).Category 
-            and doc.GetElement(elid).Category.Id == stairs_category_id]
+    """Selected stairs (category Stairs) and the IDs of the other selected elements (ignored)."""
+    stairs_category_id = safe.id_value(ElementId(BuiltInCategory.OST_Stairs))
+    stairs = []
+    ignored = []
+    for elid in uidoc.Selection.GetElementIds():
+        el = doc.GetElement(elid)
+        if el is not None and el.Category is not None and safe.id_value(el.Category.Id) == stairs_category_id:
+            stairs.append(el)
+        else:
+            ignored.append(safe.id_value(elid))
+    return stairs, ignored
 
-def get_stair_bottom_info(stair):
-    """Get base level, offset, and absolute elevation of a stair."""
-    level_id = stair.get_Parameter(BuiltInParameter.STAIRS_BASE_LEVEL_PARAM).AsElementId()
-    if level_id == ElementId.InvalidElementId:
-        return None, 0, 0
-        
-    level = doc.GetElement(level_id)
-    offset_param = stair.get_Parameter(BuiltInParameter.STAIRS_BASE_OFFSET)
-    offset = offset_param.AsDouble() if offset_param else 0
-    
-    absolute_elevation = level.Elevation + offset
-    return level, offset, absolute_elevation
-
-def get_stair_top_info(stair):
-    """Get top constraint level, offset, and absolute elevation of a stair."""
-    level_id = stair.get_Parameter(BuiltInParameter.STAIRS_TOP_LEVEL_PARAM).AsElementId()
-    if level_id == ElementId.InvalidElementId:
-        return None, 0, 0
-    
-    top_level = doc.GetElement(level_id)
-    if not top_level:
-        return None, 0, 0
-        
-    top_offset_param = stair.get_Parameter(BuiltInParameter.STAIRS_TOP_OFFSET)
-    top_offset = top_offset_param.AsDouble() if top_offset_param else 0
-    
-    absolute_top_elevation = top_level.Elevation + top_offset
-    return top_level, top_offset, absolute_top_elevation
 
 def get_most_common_level(stairs):
-    """Get the level that has the most stairs in the selection."""
-    if not stairs:
+    """The Base Level that has the most stairs in the selection."""
+    levels = {}
+    counter = Counter()
+    for stair in stairs:
+        level, _reason = safe.level_of(DB, doc, stair, BASE_LEVEL_BIP)
+        if level is not None:
+            key = safe.id_value(level.Id)
+            levels[key] = level
+            counter[key] += 1
+    if not counter:
         return None
-    
-    stair_levels = [get_stair_bottom_info(stair)[0] for stair in stairs if get_stair_bottom_info(stair)[0]]
-    level_counter = Counter(stair_levels)
-    
-    # Return the most common level or the highest level if there's a tie
-    if level_counter:
-        most_common = level_counter.most_common(1)[0][0]
-        return most_common
-    
-    return None
+    return levels[counter.most_common(1)[0][0]]
 
-def change_stair_bottom_level(stair, new_level):
-    """Changes the Base Level of a stair and adjusts offset to maintain position."""
-    try:
-        # Get current level, offset, and absolute elevation
-        current_level, current_offset, current_absolute_elevation = get_stair_bottom_info(stair)
-        if not current_level:
-            return False
-            
-        # Find level parameter
-        level_param = stair.get_Parameter(BuiltInParameter.STAIRS_BASE_LEVEL_PARAM)
-        offset_param = stair.get_Parameter(BuiltInParameter.STAIRS_BASE_OFFSET)
-        if not level_param or not offset_param:
-            return False
-            
-        # Calculate new offset
-        new_offset = current_absolute_elevation - new_level.Elevation
-        
-        # Change level first
-        level_param.Set(new_level.Id)
-        
-        # Then adjust offset
-        offset_param.Set(new_offset)
-        
-        return True
-        
-    except Exception as e:
-        print("Error changing stair Base Level: {}".format(str(e)))
-        return False
-
-def change_stair_top_level(stair, new_level):
-    """Changes the Top Level of a stair and adjusts offset to maintain position."""
-    try:
-        # Get current top constraint info
-        current_top_level, current_top_offset, current_top_absolute_elevation = get_stair_top_info(stair)
-        if not current_top_level:
-            return False
-            
-        # Get parameters needed to modify
-        top_level_param = stair.get_Parameter(BuiltInParameter.STAIRS_TOP_LEVEL_PARAM)
-        top_offset_param = stair.get_Parameter(BuiltInParameter.STAIRS_TOP_OFFSET)
-        
-        if not top_level_param or not top_offset_param:
-            return False
-        
-        # Calculate new offset
-        new_top_offset = current_top_absolute_elevation - new_level.Elevation
-        
-        # Set the top level parameter to the new level ID
-        top_level_param.Set(new_level.Id)
-        
-        # Set the new offset
-        top_offset_param.Set(new_top_offset)
-        
-        return True
-        
-    except Exception as e:
-        print("Error changing stair Top Level: {}".format(str(e)))
-        return False
-
-def is_top_constrained_to_level(stair):
-    """Check if stair's top is constrained to a level."""
-    try:
-        # Get the top level parameter
-        top_level_param = stair.get_Parameter(BuiltInParameter.STAIRS_TOP_LEVEL_PARAM)
-        if not top_level_param:
-            return False
-        
-        # Check if it's connected to a level by seeing if the AsElementId is valid
-        level_id = top_level_param.AsElementId()
-        return level_id != ElementId.InvalidElementId
-    except:
-        return False
 
 def main():
-    # Get selected stairs
-    selected_stairs = get_selected_stairs()
-    
+    selected_stairs, ignored = get_selected_stairs()
+
     if not selected_stairs:
         forms.alert("Please select stair elements.", title="No Stairs Selected")
         return
-    
-    # Get all levels
+
     all_levels = get_levels()
     level_options = {lvl.Name: lvl for lvl in all_levels}
-    
-    # Find the level that has the most selected elements
+    level_names = [lvl.Name for lvl in all_levels]
+
     most_common_level = get_most_common_level(selected_stairs)
     default_level_name = most_common_level.Name if most_common_level else all_levels[0].Name
-    
-    # Let user select target bottom constraint level
+
     selected_level_name = forms.ask_for_one_item(
-        sorted(level_options.keys(), key=lambda name: level_options[name].Elevation, reverse=True),
+        level_names,
         default=default_level_name,
         prompt="Select target Base Level:",
         title="Change Stair Base Level"
     )
-    
+
     if not selected_level_name:
         return
-    
+
     target_level = level_options[selected_level_name]
-    
-    # Ask user about top constraint handling
+
     top_constraint_options = ["Do not change Top Level", "Change Top Level"]
     selected_top_option = forms.ask_for_one_item(
         top_constraint_options,
@@ -180,78 +95,35 @@ def main():
         prompt="Top Level handling:",
         title="Top Level Options"
     )
-    
+
     if not selected_top_option:
         return
-    
-    # If changing top constraint, ask for target level
-    target_top_level = None
+
+    steps = [safe.LevelStep("Base Level", BASE_LEVEL_BIP, BASE_OFFSET_BIP, target_level)]
     if selected_top_option == "Change Top Level":
         selected_top_level_name = forms.ask_for_one_item(
-            sorted(level_options.keys(), key=lambda name: level_options[name].Elevation, reverse=True),
+            level_names,
             default=default_level_name,
             prompt="Select target Top Level:",
             title="Change Stair Top Level"
         )
-        
+
         if not selected_top_level_name:
             return
-            
-        target_top_level = level_options[selected_top_level_name]
-    
-    # Process each stair
-    bottom_success_count = 0
-    bottom_fail_count = 0
-    top_success_count = 0
-    top_fail_count = 0
-    top_not_applicable_count = 0
-    
-    # Start a transaction
-    with Transaction(doc, "Change Stair Level") as t:
-        t.Start()
-        
-        try:
-            for stair in selected_stairs:
-                # Change bottom constraint
-                if change_stair_bottom_level(stair, target_level):
-                    bottom_success_count += 1
-                else:
-                    bottom_fail_count += 1
-                
-                # Handle top constraint if requested
-                if selected_top_option == "Change Top Level":
-                    # Explicitly check if stair's top is constrained to level
-                    is_top_level = is_top_constrained_to_level(stair)
-                    
-                    if is_top_level:
-                        # Try to change top constraint
-                        if change_stair_top_level(stair, target_top_level):
-                            top_success_count += 1
-                        else:
-                            top_fail_count += 1
-                    else:
-                        top_not_applicable_count += 1
-                    
-            t.Commit()
-        except Exception as e:
-            t.RollBack()
-            forms.alert("Error: {}".format(str(e)), title="Transaction Failed")
-            return
-    
-    # Report results
-    result_message = "{} stairs Base Level changed to \n'{}'".format(bottom_success_count, target_level.Name)
-    if bottom_fail_count > 0:
-        result_message += "\n{} stairs Base Level could not be changed!".format(bottom_fail_count)
-    
-    if selected_top_option == "Change Top Level":
-        result_message += "\n\n{} stairs Top Level changed to \n'{}'".format(
-            top_success_count, target_top_level.Name)
-        if top_fail_count > 0:
-            result_message += "\n{} stairs Top Level could not be changed!".format(top_fail_count)
-        if top_not_applicable_count > 0:
-            result_message += "\n\n{} stairs did not have a Top Level constraint".format(top_not_applicable_count)
-    
-    forms.alert(result_message, title="Operation Complete")
+
+        steps.append(safe.LevelStep("Top Level", TOP_LEVEL_BIP, TOP_OFFSET_BIP,
+                                    level_options[selected_top_level_name], required=False))
+
+    tx, skipped = safe.change_levels(DB, doc, selected_stairs, steps, TITLE)
+
+    summary, details = safe.level_report(KIND, steps, tx, skipped, ignored, "not stairs")
+    if details:
+        show = safe.Printer(script.get_output(), DB)
+        show(TITLE)
+        for line in details:
+            show(line)
+    forms.alert(summary, title=TITLE)
+
 
 if __name__ == "__main__":
     main()

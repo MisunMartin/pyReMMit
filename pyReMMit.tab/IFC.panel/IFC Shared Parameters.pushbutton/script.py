@@ -1,7 +1,15 @@
 import clr
 import os
+import sys
 from Autodesk.Revit.DB import *
 from Autodesk.Revit.UI import *
+from pyrevit import DB, script
+
+try:
+    import remmit_safe_edit as safe
+except ImportError:  # extension lib folder is not on sys.path
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'lib'))
+    import remmit_safe_edit as safe
 
 clr.AddReference('RevitAPI')
 clr.AddReference('RevitAPIUI')
@@ -127,6 +135,125 @@ def get_category_for_bic(bic):
         return None
 
 # ---------------------------------------
+# Helpers: target categories and bindings
+# ---------------------------------------
+def get_target_categories():
+    """Categories of MAJOR_CATEGORIES that can be bound in this model, and names of the others."""
+    categories = []
+    unavailable = []
+    for built_in_cat in MAJOR_CATEGORIES:
+        category = get_category_for_bic(built_in_cat)
+        try:
+            usable = category is not None and (
+                built_in_cat == BuiltInCategory.OST_StairsStringerCarriage or category.AllowsBoundParameters)
+        except:
+            usable = False
+        if usable:
+            categories.append(category)
+        else:
+            unavailable.append(str(built_in_cat))
+    return categories, unavailable
+
+
+def find_definition(shared_params_file_obj, param_name):
+    for group_iter in shared_params_file_obj.Groups:
+        for def_iter in group_iter.Definitions:
+            if def_iter.Name == param_name:
+                return def_iter
+    return None
+
+
+def binding_kind(binding):
+    if binding is None:
+        return None
+    if isinstance(binding, InstanceBinding):
+        return "instance"
+    if isinstance(binding, TypeBinding):
+        return "type"
+    return "other"
+
+
+def category_ids(categories):
+    return [safe.id_value(c.Id) for c in categories]
+
+
+def bind_parameter(param_def, binding_type, target_categories, messages):
+    """Insert the binding, or add the missing target categories to the existing
+    binding (ReInsert with existing + target categories). Never removes a category.
+    Returns True when the parameter is bound."""
+    param_name = param_def.Name
+    bindings = doc.ParameterBindings
+    # Look the binding up BEFORE Insert: Insert of a bound parameter posts an error
+    # and the error rolls back the whole transaction
+    key, existing_binding, conflict = safe.find_binding(DB, doc, param_def)
+    if conflict:
+        messages.append("NOT CHANGED '{}': {} - check it in Manage > Project Parameters".format(
+            param_name, conflict))
+        return False
+    existing_categories = list(existing_binding.Categories) if existing_binding is not None else []
+    existing_ids = category_ids(existing_categories)
+    action, added_ids = safe.plan_binding(binding_kind(existing_binding), binding_type,
+                                          existing_ids, category_ids(target_categories))
+
+    if action == "kind_conflict":
+        messages.append("NOT CHANGED '{}': it is bound as {} parameter, this button binds {} parameters - "
+                        "change it manually (changing the kind would drop the values)".format(
+                            param_name, binding_kind(existing_binding), binding_type))
+        return False
+    if action == "keep":
+        messages.append("Parameter '{}' already has all target categories".format(param_name))
+        return True  # Still True so we can ensure the "Vary" toggle is set
+
+    added = [c for c in target_categories if safe.id_value(c.Id) in added_ids]
+    category_set = app.Create.NewCategorySet()
+    for category in existing_categories + added:
+        category_set.Insert(category)
+    new_binding = (app.Create.NewTypeBinding(category_set) if binding_type == "type"
+                   else app.Create.NewInstanceBinding(category_set))
+
+    if action == "insert":
+        ok = bindings.Insert(key, new_binding, GroupTypeId.Ifc)
+    else:
+        ok = bindings.ReInsert(key, new_binding, GroupTypeId.Ifc)
+    if not ok:
+        messages.append("FAILED '{}': Revit did not accept the binding ({} returned False) - "
+                        "binding not changed".format(param_name, "Insert" if action == "insert" else "ReInsert"))
+        return existing_binding is not None
+
+    _key, now_binding, _conflict = safe.find_binding(DB, doc, key)
+    now_ids = set(category_ids(now_binding.Categories)) if now_binding is not None else set()
+    lost = [c.Name for c in existing_categories if safe.id_value(c.Id) not in now_ids]
+    if lost:
+        # Values of these categories would be lost - roll back the whole transaction
+        raise Exception("Revit removed existing categories of '{}' ({}) - nothing saved".format(
+            param_name, ", ".join(lost)))
+    not_bound = [c.Name for c in added if safe.id_value(c.Id) not in now_ids]
+    accepted = [c.Name for c in added if safe.id_value(c.Id) in now_ids]
+
+    if action == "insert":
+        messages.append("Added NEW {} parameter: {} ({} categories)".format(binding_type, param_name, len(accepted)))
+    else:
+        messages.append("UPDATED {} parameter: {} - added categories: {}; all {} existing categories kept".format(
+            binding_type, param_name, ", ".join(accepted) or "none", len(existing_categories)))
+    if not_bound:
+        messages.append("  -> WARNING: Revit did not bind these categories: {}".format(", ".join(not_bound)))
+    return True
+
+
+def set_vary_by_group(param_name, messages):
+    # We must find the InternalDefinition to access SetAllowVaryBetweenGroups
+    it = doc.ParameterBindings.ForwardIterator()
+    while it.MoveNext():
+        # Match by name (or GUID for shared parameters)
+        if it.Key.Name == param_name:
+            internal_def = it.Key
+            try:
+                internal_def.SetAllowVaryBetweenGroups(doc, True)
+                messages.append("  -> Set to 'Values can vary by group instance'")
+            except Exception as e:
+                messages.append("  -> Could not set 'Vary by group instance': {}".format(e))
+
+# ---------------------------------------
 # Helper: Add shared parameters
 # ---------------------------------------
 def add_shared_parameters(shared_params_file, target_params, binding_type):
@@ -140,89 +267,47 @@ def add_shared_parameters(shared_params_file, target_params, binding_type):
     # --- STORE THE ORIGINAL SHARED PARAMETER FILE PATH ---
     original_shared_params_path = app.SharedParametersFilename
 
-    transaction = Transaction(doc, "Add/Update Shared Parameters")
-    transaction.Start()
-
     try:
         app.SharedParametersFilename = full_path
         shared_params_file_obj = app.OpenSharedParameterFile()
 
         if shared_params_file_obj is None:
             TaskDialog.Show("Error", "Could not open shared parameters file")
-            transaction.RollBack()
             return
 
-        target_category_set = app.Create.NewCategorySet()
-        target_categories = []
+        target_categories, unavailable = get_target_categories()
+        messages = []
 
-        for built_in_cat in MAJOR_CATEGORIES:
-            try:
-                category = get_category_for_bic(built_in_cat)
-                if category and (built_in_cat == BuiltInCategory.OST_StairsStringerCarriage or category.AllowsBoundParameters):
-                    target_category_set.Insert(category)
-                    target_categories.append(category.Name)
-            except:
-                continue
+        def work():
+            for param_name in target_params:
+                param_def = find_definition(shared_params_file_obj, param_name)
+                if not param_def:
+                    messages.append("Parameter '" + param_name + "' not found in shared parameters file")
+                    continue
+                bound = bind_parameter(param_def, binding_type, target_categories, messages)
+                # --- SET 'VALUES CAN VARY BY GROUP INSTANCE' ---
+                if bound and binding_type == "instance":
+                    set_vary_by_group(param_name, messages)
 
-        for param_name in target_params:
-            param_def = None
-            for group_iter in shared_params_file_obj.Groups:
-                for def_iter in group_iter.Definitions:
-                    if def_iter.Name == param_name:
-                        param_def = def_iter
-                        break
-                if param_def:
-                    break
+        tx = safe.run_transaction(DB, doc, "Add/Update Shared Parameters", work)
 
-            if not param_def:
-                print("Parameter '" + param_name + "' not found in shared parameters file")
-                continue
+        show = safe.Printer(script.get_output(), DB)
+        if tx.committed:
+            for message in messages:
+                show(message)
+            if unavailable:
+                show("Categories not available in this model (not bound): {}".format(", ".join(unavailable)))
+            for line in tx.warning_lines():
+                show(line)
+        else:
+            for line in tx.failure_lines():
+                show(line)
+            if messages:
+                show("Planned, but NOT saved:")
+                for message in messages:
+                    show("  " + message)
+            TaskDialog.Show("Error", safe.dialog_text(tx.failure_lines()))
 
-            existing_binding = doc.ParameterBindings.get_Item(param_def)
-            success = False
-
-            # --- ADD OR UPDATE BINDING ---
-            if existing_binding is None:
-                new_binding = (app.Create.NewTypeBinding(target_category_set) if binding_type == "type"
-                               else app.Create.NewInstanceBinding(target_category_set))
-                if doc.ParameterBindings.Insert(param_def, new_binding, GroupTypeId.Ifc):
-                    print("Added NEW {} parameter: {}".format(binding_type, param_name))
-                    success = True
-            else:
-                current_categories = {c.Name for c in existing_binding.Categories}
-                target_category_names = set(target_categories)
-                if not target_category_names.issubset(current_categories):
-                    new_binding = (app.Create.NewTypeBinding(target_category_set) if binding_type == "type"
-                                   else app.Create.NewInstanceBinding(target_category_set))
-                    doc.ParameterBindings.Remove(param_def)
-                    if doc.ParameterBindings.Insert(param_def, new_binding, GroupTypeId.Ifc):
-                        print("UPDATED {} parameter: {}".format(binding_type, param_name))
-                        success = True
-                else:
-                    print("Parameter '{}' already has all target categories".format(param_name))
-                    success = True # Still True so we can ensure the "Vary" toggle is set
-
-            # --- NEW LOGIC: SET 'VALUES CAN VARY BY GROUP INSTANCE' ---
-            if success and binding_type == "instance":
-                # We must find the InternalDefinition to access SetAllowVaryBetweenGroups
-                binding_map = doc.ParameterBindings
-                it = binding_map.ForwardIterator()
-                while it.MoveNext():
-                    # Match by name (or GUID for shared parameters)
-                    if it.Key.Name == param_name:
-                        internal_def = it.Key
-                        try:
-                            internal_def.SetAllowVaryBetweenGroups(doc, True)
-                            print("  -> Set to 'Values can vary by group instance'")
-                        except Exception as e:
-                            print("  -> Could not set 'Vary by group instance': {}".format(e))
-
-        transaction.Commit()
-
-    except Exception as e:
-        transaction.RollBack()
-        TaskDialog.Show("Error", "An error occurred: " + str(e))
-   
     finally:
         # --- REVERT TO ORIGINAL SHARED PARAMETER FILE ---
         if original_shared_params_path:
