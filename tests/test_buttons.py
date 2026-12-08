@@ -7,7 +7,9 @@ Run from the repository root:
 BUTTONS_ROOT=<folder> runs the same tests against another copy of the
 extension (e.g. the original code before the fix).
 """
+import contextlib
 import glob
+import io
 import os
 import re
 import sys
@@ -391,7 +393,9 @@ class ChangeLevelTests(unittest.TestCase):
             dialog = world.forms.alerts[-1][1]
             self.assertLessEqual(len(dialog.splitlines()), 5)
             self.assertIn("NO SECOND ATTEMPT", dialog)
-            self.assertIn("deselect", dialog)
+            # K4-6: the advice fits a reported element that is joined or attached to the selection
+            self.assertIn("joined or attached to the selection - Reload Latest, ask the colleague to relinquish "
+                          "them or deselect joined elements.", dialog)
             self.assertRegex(out, r"does not belong to any edited element \(1\): IDs 999999")
         self.each(check)
 
@@ -566,7 +570,7 @@ class AssignStoreyTests(unittest.TestCase):
         walls (no Host, type or stair): with many walls the output says what is going on."""
         world, manual, empty, no_level, a_type = storey_world()
         walls = self.many_walls(world, 600)
-        child = fr.Element(world.doc, "dependent")
+        child = fr.Element(world.doc, "dependent", category=world.category("GenericModel"))
         world.add_dependent(walls[5], child)
         world.refuse_on_commit(walls[5], "Element is owned by colleague", report_ids=[child.Id.Value])
         world.select(*walls)
@@ -576,6 +580,21 @@ class AssignStoreyTests(unittest.TestCase):
         self.assertIn("600 of 600 edited elements checked", out)
         self.assertIsNone(walls[5].LookupParameter("IfcSpatialContainer").AsString())
         self.assertEqual(walls[6].LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+
+    def test_k4_3_non_model_element_is_not_searched_for(self):
+        """The error names an element without a model category (e.g. Project Information):
+        it is not searched for among the dependent elements of 600 written walls."""
+        world, manual, empty, no_level, a_type = storey_world()
+        walls = self.many_walls(world, 600)
+        info = fr.Element(world.doc, "Project Information")  # no category
+        world.refuse_on_commit(walls[5], "Project Information is owned by colleague", report_ids=[info.Id.Value])
+        world.select(*walls)
+        out, calls = self.count_dependent_calls(world)
+        self.assertEqual(calls, [info.Id.Value])
+        self.assertNotIn("Looking up the dependent elements", out)
+        self.assertIn("NO SECOND ATTEMPT", out)
+        self.assertRegex(out, r"does not belong to any edited element \(1\): IDs {}".format(info.Id.Value))
+        self.assertIsNone(walls[6].LookupParameter("IfcSpatialContainer").AsString())
 
 
 def stairs_world():
@@ -829,7 +848,7 @@ class LibraryTests(unittest.TestCase):
         door = fr.Element(doc, "door")
         door.Host = wall
         wall2 = fr.Wall(doc, "wall2")
-        opening = fr.Element(doc, "opening")
+        opening = fr.Element(doc, "opening", category=world.category("GenericModel"))
         world.add_dependent(wall2, opening)
         stair = fr.Stairs(doc, "stair")
         run_ = fr.Element(doc, "run")
@@ -839,6 +858,163 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(found, {door.Id.Value: [(wall.Id.Value, "child")],
                                  opening.Id.Value: [(wall2.Id.Value, "child")],
                                  stair.Id.Value: [(run_.Id.Value, "parent")]})
+
+    def test_k4_3_k4_4_related_edited_type_and_non_model(self):
+        """K4-4: the edited type explains the error - the edited host of the reported door
+        and the edited doors in the reported wall are only 'kept'; K4-3: an element without
+        a model category is not searched for among the dependent elements."""
+        safe = self.lib()
+        world = fr.World()
+        doc = world.doc
+        walls = world.category("Walls")
+        doors = world.category("Doors")
+        wall_type = fr.ElementType(doc, "wall type", category=walls)
+        door_type = fr.ElementType(doc, "door type", category=doors)
+        host = fr.Wall(doc, "host", category=walls, type_id=wall_type.Id)
+        door = fr.Element(doc, "door", category=doors, type_id=door_type.Id)
+        door.Host = host
+        named_wall = fr.Wall(doc, "named wall", category=walls, type_id=wall_type.Id)
+        hosted = fr.Element(doc, "hosted door", category=doors)
+        world.add_dependent(named_wall, hosted)
+        info = fr.Element(doc, "Project Information")  # no category
+        world.add_dependent(host, info)  # would be found by a search - must not be searched for
+        own = dict((e.Id.Value, e) for e in (wall_type, door_type, host, hosted))
+        kept = {}
+        found = safe.related_edited(fr, doc, own, [door.Id.Value, named_wall.Id.Value, info.Id.Value], kept=kept)
+        self.assertEqual(found, {door.Id.Value: [(door_type.Id.Value, "child")],
+                                 named_wall.Id.Value: [(wall_type.Id.Value, "child")]})
+        self.assertEqual(kept, {door.Id.Value: [(host.Id.Value, "child")],
+                                named_wall.Id.Value: [(hosted.Id.Value, "parent")]})
+
+    def write_plans(self, safe, world, elements, answer=0, set_aside=None, show=None):
+        """IfcName := 'NEW' on the elements (+ the set-aside plan) with execute_plans."""
+        plan = safe.WritePlan("IfcName")
+        for element in elements:
+            param = element.LookupParameter("IfcName")
+            plan.add(element, "", param.AsString() or "", "NEW")
+        plans = [plan] + ([set_aside] if set_aside is not None else [])
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            tx, cancelled = safe.execute_plans(fr, world.doc, plans, "Test", choose=lambda m, d, o: o[answer],
+                                               show=show, set_aside=set_aside)
+            if tx is not None:
+                for line in safe.plans_report_lines(plans, tx, cancelled):
+                    print(line)
+        return plan, tx, printed.getvalue()
+
+    def ifc_element(self, world, cls, name, category, value=None, **kwargs):
+        element = cls(world.doc, name, category=world.categories.get(category) or world.category(category),
+                      **kwargs)
+        element.add_param(fr.Parameter(world.doc, "IfcName", value))
+        return element
+
+    def test_k4_1_named_edited_parent_leaves_out_its_edited_parts(self):
+        """Revit names the edited stair also for the change of its edited run: the run is
+        left out with the stair. A named edited type keeps its edited instances."""
+        safe = self.lib()
+        world = fr.World()
+        stair = self.ifc_element(world, fr.Stairs, "stair", "Stairs")
+        run_ = self.ifc_element(world, fr.Element, "run", "StairsRuns")
+        stair.runs = [run_.Id]
+        wall_type = self.ifc_element(world, fr.ElementType, "wall type", "Walls")
+        instance = self.ifc_element(world, fr.Wall, "instance", "Walls", type_id=wall_type.Id)
+        world.add_dependent(wall_type, instance)  # the dependent elements of a type are its instances
+        other = self.ifc_element(world, fr.Wall, "other", "Walls")
+        world.refuse_on_commit(stair, "Stair is owned by colleague")
+        world.refuse_on_commit(run_, "Stair is owned by colleague", report_ids=[stair.Id.Value])
+        world.refuse_on_commit(wall_type, "Type is owned by colleague")
+        plan, tx, out = self.write_plans(safe, world, [stair, run_, wall_type, instance, other])
+        self.assertTrue(tx.committed, out)
+        self.assertEqual(other.LookupParameter("IfcName").AsString(), "NEW")
+        self.assertEqual(instance.LookupParameter("IfcName").AsString(), "NEW")
+        self.assertIsNone(run_.LookupParameter("IfcName").AsString())
+        self.assertIsNone(stair.LookupParameter("IfcName").AsString())
+        self.assertEqual(sorted(tx.refused), sorted([stair.Id.Value, run_.Id.Value, wall_type.Id.Value]))
+        self.assertIn("refused by Revit at commit - it belongs to element IDs {}".format(stair.Id.Value),
+                      tx.refused[run_.Id.Value])
+
+    def test_k4_2_unrelated_element_sets_aside_in_the_same_attempt(self):
+        """An edited wall is refused and the special element is refused naming an element
+        related to nothing (Project Information): one second attempt without both."""
+        safe = self.lib()
+        world = fr.World()
+        wall = self.ifc_element(world, fr.Wall, "wall", "Walls")
+        other = self.ifc_element(world, fr.Wall, "other", "Walls")
+        location = fr.Element(world.doc, "location")
+        location.add_param(fr.Parameter(world.doc, "Site Location (GPS)", None))
+        special = safe.WritePlan("Site Location (GPS)")
+        special.add(location, "", "", "B")
+        info = fr.Element(world.doc, "Project Information")
+        world.refuse_on_commit(wall, "Wall is owned by colleague")
+        world.refuse_on_commit(location, "Project Information is owned by colleague", report_ids=[info.Id.Value])
+        plan, tx, out = self.write_plans(safe, world, [wall, other], set_aside=special)
+        self.assertTrue(tx.committed, out)
+        self.assertEqual(other.LookupParameter("IfcName").AsString(), "NEW")
+        self.assertIsNone(location.LookupParameter("Site Location (GPS)").AsString())
+        self.assertEqual(tx.set_aside, "Site Location (GPS)")
+        self.assertIn("SECOND ATTEMPT: Revit refused the first attempt; the change was saved without the 1 edited "
+                      "elements it reported or related to them and without Site Location (GPS), because an element "
+                      "in the error is not related to any edited element", out)
+
+    def test_k4_4_edited_type_explains_the_error(self):
+        """Revit names a door that is not edited; its edited type explains it: only the type
+        is left out, the edited host wall is written."""
+        safe = self.lib()
+        world = fr.World()
+        door_type = self.ifc_element(world, fr.ElementType, "door type", "Doors")
+        host = self.ifc_element(world, fr.Wall, "host", "Walls")
+        door = fr.Element(world.doc, "door", category=world.categories["Doors"], type_id=door_type.Id)
+        door.Host = host
+        world.refuse_on_commit(door_type, "Door is owned by colleague", report_ids=[door.Id.Value])
+        plan, tx, out = self.write_plans(safe, world, [door_type, host])
+        self.assertTrue(tx.committed, out)
+        self.assertEqual(host.LookupParameter("IfcName").AsString(), "NEW")
+        self.assertIsNone(door_type.LookupParameter("IfcName").AsString())
+        self.assertIsNone(tx.narrow)
+        self.assertIn("related edited elements IDs {} kept - the edited type explains the error".format(
+            host.Id.Value), out)
+
+    def test_k4_4_kept_host_is_left_out_when_the_narrow_attempt_is_refused(self):
+        """The door is named because of its edited host, not of its edited type: the second
+        attempt without the type only is refused, so it is repeated without the host too -
+        the narrower choice never leaves the whole change unsaved."""
+        safe = self.lib()
+        world = fr.World()
+        door_type = self.ifc_element(world, fr.ElementType, "door type", "Doors")
+        host = self.ifc_element(world, fr.Wall, "host", "Walls")
+        other = self.ifc_element(world, fr.Wall, "other", "Walls")
+        door = fr.Element(world.doc, "door", category=world.categories["Doors"], type_id=door_type.Id)
+        door.Host = host
+        world.refuse_on_commit(door_type, "Door is owned by colleague", report_ids=[door.Id.Value])
+        world.refuse_on_commit(host, "Door is owned by colleague", report_ids=[door.Id.Value])
+        plan, tx, out = self.write_plans(safe, world, [door_type, host, other])
+        self.assertTrue(tx.committed, out)
+        self.assertEqual(other.LookupParameter("IfcName").AsString(), "NEW")
+        self.assertIsNone(host.LookupParameter("IfcName").AsString())
+        self.assertEqual(tx.widened, [host.Id.Value])
+        self.assertIn("Second attempt that kept the related edited elements IDs {} (the edited type explains the "
+                      "error) - Revit refused it too, so they were left out as well:".format(host.Id.Value), out)
+        self.assertIn("related edited elements IDs {} left out too - the second attempt that kept them was "
+                      "refused as well".format(host.Id.Value), out)
+        self.assertRegex(out, r"NOT written:\n\s+refused by Revit at commit - its dependent element IDs {}[^\n]*"
+                              r"IDs [^\n]*{}".format(door.Id.Value, host.Id.Value))
+
+    def test_k4_5_preview_has_its_own_budget_of_links(self):
+        """300 planned overwrites: the list before the question has 200 clickable IDs from its
+        own budget (also after Cancel), the budget of the report stays untouched."""
+        safe = self.lib()
+        world = fr.World()
+        elements = [self.ifc_element(world, fr.Wall, "w", "Walls", value="OLD") for _ in range(300)]
+        show = safe.Printer(fr.Output(), fr)
+        plan, tx, out = self.write_plans(safe, world, elements, answer=2, show=show)  # Cancel
+        self.assertIsNone(tx)
+        self.assertEqual(len(linked_ids(world)), 200)
+        self.assertEqual(show.used, 0)
+        self.assertIn("(first 200 IDs clickable, 100 more as text)", out)
+        preview = show.with_budget(1)  # the note names the list, the report still has its links
+        preview.format("Walls (1): IDs 400001")
+        self.assertTrue(preview.format("Walls (1): IDs 400002").endswith(
+            "400002 (as text - limit of clickable IDs in this list reached)"))
+        self.assertEqual(show.used, 0)
 
     def test_k3_2_link_budget_per_run(self):
         safe = self.lib()

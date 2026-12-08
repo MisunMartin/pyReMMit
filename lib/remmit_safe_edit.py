@@ -25,6 +25,7 @@ LINK_BATCH = 50      # IDs per clickable link (a pyRevit link is a URL, max. ~20
 LINK_BUDGET = 1000   # clickable IDs in the whole output of one run, more IDs are printed as text
 LINK_RESERVE = 500   # more clickable IDs only for problem lines (NOT changed / NOT written, skipped, Revit errors)
 SCAN_NOTICE = 500    # edited elements: a longer lookup of dependent elements prints its progress
+PREVIEW_LINKS = 200  # clickable IDs in the list of planned overwrites before the question (own budget)
 DIALOG_LINES = 5     # lines of a result dialog, the rest is in the output window
 DIALOG_WIDTH = 160   # characters per dialog line
 
@@ -126,12 +127,14 @@ class Printer(object):
     when a link cannot be made, the IDs are printed as text. text(line) prints
     a line without links."""
 
-    def __init__(self, output=None, DB=None, batch=LINK_BATCH, budget=LINK_BUDGET, reserve=LINK_RESERVE):
+    def __init__(self, output=None, DB=None, batch=LINK_BATCH, budget=LINK_BUDGET, reserve=LINK_RESERVE,
+                 scope="output"):
         self.output = output
         self.DB = DB
         self.batch = batch
         self.budget = budget
         self.reserve = reserve
+        self.scope = scope  # what the budget covers, named in the note on IDs printed as text
         self.used = 0  # clickable IDs printed so far
 
     def _available(self, problem):
@@ -145,7 +148,7 @@ class Printer(object):
         rest = ids[count:]
         self.used += count
         if not clickable:
-            return "IDs {} (as text - limit of clickable IDs in this output reached)".format(ids_text(ids))
+            return "IDs {} (as text - limit of clickable IDs in this {} reached)".format(ids_text(ids), self.scope)
         parts = []
         for start in range(0, len(clickable), self.batch):
             chunk = clickable[start:start + self.batch]
@@ -172,6 +175,11 @@ class Printer(object):
         """Print without links (e.g. views and annotations - not model elements)."""
         print(line)
 
+    def with_budget(self, budget):
+        """Printer for the same output with its own budget of clickable IDs and
+        no reserve (e.g. the list of planned overwrites before the question)."""
+        return Printer(self.output, self.DB, self.batch, budget, 0, "list")
+
 
 # ---------------------------------------------------------------------------
 # Transactions
@@ -193,6 +201,9 @@ class TxResult(object):
         self.own_count = 0   # number of edited elements (run_with_retry)
         self.no_retry = None  # why there was no second attempt after a refused commit
         self.set_aside = None  # label of the elements left out of the second attempt (set_aside)
+        self.aside_ids = []    # IDs of those set-aside elements (part of refused)
+        self.narrow = None     # TxResult of a refused second attempt that kept the related elements
+        self.widened = []      # IDs left out only after that narrower second attempt was refused
 
     @property
     def outcome(self):
@@ -227,6 +238,26 @@ class TxResult(object):
         lines.extend(problem_lines(reason_lines(self.dependent, "    ")))
         return lines
 
+    def _without(self):
+        """What the second attempt left out, for the result texts."""
+        others = len(self.refused) - len(self.aside_ids)
+        parts = []
+        if others:
+            parts.append("the {} edited elements it reported or related to them".format(others))
+        if self.set_aside:
+            parts.append(self.set_aside)
+        return " and without ".join(parts) or "the elements it reported"
+
+    def narrow_lines(self):
+        """The refused second attempt that kept the related edited elements (see run_with_retry)."""
+        if self.narrow is None:
+            return []
+        lines = problem_lines([
+            "  Second attempt that kept the related edited elements IDs {} (the edited type explains the error) "
+            "- Revit refused it too, so they were left out as well:".format(ids_text(self.widened))])
+        lines.extend(self.narrow.error_lines("    "))
+        return lines
+
     def failure_lines(self):
         """Why nothing was changed. Empty list when the transaction was committed."""
         if self.committed:
@@ -235,10 +266,8 @@ class TxResult(object):
             lines = ["RESULT UNKNOWN: Revit has not finished '{}' (status Pending) and waits for a "
                      "decision in a Revit dialog. Check the model before you continue.".format(self.name)]
         elif self.first is not None:
-            without = self.set_aside or "the {} edited elements it reported or related to them".format(
-                len(self.refused))
             lines = ["NOTHING WAS CHANGED: Revit did not commit '{}' (status {}), not even in the second "
-                     "attempt without {}.".format(self.name, status_name(self.status), without)]
+                     "attempt without {}.".format(self.name, status_name(self.status), self._without())]
         else:
             lines = ["NOTHING WAS CHANGED: Revit did not commit '{}' (status {}).".format(
                 self.name, status_name(self.status))]
@@ -250,6 +279,7 @@ class TxResult(object):
         if self.first is not None:
             lines.append("  First attempt - Revit errors:")
             lines.extend(self.first.error_lines("    "))
+        lines.extend(self.narrow_lines())
         lines.extend(self.dependent_lines())
         return lines
 
@@ -257,22 +287,29 @@ class TxResult(object):
         """After a committed second attempt: what happened in the first one."""
         if not self.committed or self.first is None:
             return []
-        if self.set_aside and self.all_refused:
+        others = len(self.refused) - len(self.aside_ids)
+        if self.all_refused and self.set_aside and not others:
             lines = ["NOTHING WAS CHANGED: Revit refused the change and its error names no edited element; the "
                      "second attempt without {} had nothing else to save.".format(self.set_aside)]
-        elif self.set_aside:
-            lines = ["SECOND ATTEMPT: Revit refused the first attempt and its error names no edited element; the "
-                     "change was saved without {} (listed as NOT written).".format(self.set_aside)]
         elif self.all_refused:
             lines = ["NOTHING WAS CHANGED: Revit refused the change because of all {} edited elements (listed as "
                      "NOT changed / NOT written); the second attempt without them had nothing to save.".format(
                          len(self.refused))]
+        elif self.set_aside and not others:
+            lines = ["SECOND ATTEMPT: Revit refused the first attempt and its error names no edited element; the "
+                     "change was saved without {} (listed as NOT written).".format(self.set_aside)]
+        elif self.set_aside:
+            lines = ["SECOND ATTEMPT: Revit refused the first attempt; the change was saved without the {} edited "
+                     "elements it reported or related to them and without {}, because an element in the error is "
+                     "not related to any edited element (listed as NOT changed / NOT written).".format(
+                         others, self.set_aside)]
         else:
             lines = ["SECOND ATTEMPT: Revit refused the first attempt; the change was saved without the {} edited "
                      "elements it reported or related to them (listed as NOT changed / NOT written).".format(
                          len(self.refused))]
         lines.append("  First attempt - Revit errors:")
         lines.extend(self.first.error_lines("    "))
+        lines.extend(self.narrow_lines())
         lines.extend(self.dependent_lines())
         return lines
 
@@ -360,8 +397,9 @@ def run_transaction(DB, doc, name, action, temporary=False):
 
 
 NO_RETRY_NO_IDS = "NO SECOND ATTEMPT: the Revit error names no element, so the same change would fail again."
-NO_RETRY_DEPENDENT = ("NO SECOND ATTEMPT: the Revit error names only elements this command does not edit - "
-                      "deselect their host elements or make them editable, then run again.")
+# at most DIALOG_WIDTH characters: the advice is shown in the result dialog
+NO_RETRY_DEPENDENT = ("NO SECOND ATTEMPT: Revit names elements joined or attached to the selection - Reload Latest, "
+                      "ask the colleague to relinquish them or deselect joined elements.")
 NO_RETRY_DEPENDENT_MODEL = ("NO SECOND ATTEMPT: the Revit error names only elements this command does not edit - "
                             "Reload Latest or ask the colleague to relinquish them, then run again.")
 
@@ -381,27 +419,81 @@ def parent_ids(element):
     """IDs of the elements that `element` belongs to, from its own properties
     (cheap, no search in the model): its type, host (FamilyInstance.Host,
     Opening.Host, Rebar.GetHostId...), super component (nested family), stair
-    (StairsRun / StairsLanding.GetStairs) and sketch owner (Sketch.OwnerId)."""
+    (StairsRun / StairsLanding.GetStairs), sketch owner (Sketch.OwnerId) and
+    tagged elements (IndependentTag)."""
     getters = (
-        lambda: element.GetTypeId(),
-        lambda: getattr(element, "Host", None),
-        lambda: element.GetHostId(),
-        lambda: getattr(element, "SuperComponent", None),
-        lambda: element.GetStairs(),
-        lambda: getattr(element, "OwnerId", None),
+        lambda: [element.GetTypeId()],
+        lambda: [getattr(element, "Host", None)],
+        lambda: [element.GetHostId()],
+        lambda: [getattr(element, "SuperComponent", None)],
+        lambda: [element.GetStairs()],
+        lambda: [getattr(element, "OwnerId", None)],
+        lambda: list(element.GetTaggedLocalElementIds()),
+        lambda: [getattr(element, "TaggedLocalElementId", None)],
     )
     ids = []
     for getter in getters:
         try:
-            vid = _element_id_of(getter())
+            values = getter()
         except Exception:
             continue
-        if vid is not None and vid not in ids:
-            ids.append(vid)
+        for value in values:
+            vid = _element_id_of(value)
+            if vid is not None and vid not in ids:
+                ids.append(vid)
     return ids
 
 
-def related_edited(DB, doc, own, reported_ids, progress=None):
+def is_element_type(DB, element):
+    cls = getattr(DB, "ElementType", None)
+    try:
+        return cls is not None and isinstance(element, cls)
+    except Exception:
+        return False
+
+
+def is_model_element(DB, element):
+    """False for an element that is not a model element: Project Information,
+    project / site location, no category or a category that is not a model
+    category. When it cannot be decided: True."""
+    for name in ("ProjectInfo", "ProjectLocation", "SiteLocation"):
+        cls = getattr(DB, name, None)
+        try:
+            if cls is not None and isinstance(element, cls):
+                return False
+        except Exception:
+            pass
+    try:
+        category = element.Category
+    except Exception:
+        return True
+    if category is None:
+        return False
+    try:
+        return category.CategoryType == DB.CategoryType.Model
+    except Exception:
+        return True
+
+
+def edited_parts(DB, own, element, eid):
+    """Edited elements that belong to the edited element eid (its
+    GetDependentElements, e.g. the runs of a stair). None for a type: its
+    dependent elements are all its instances."""
+    if is_element_type(DB, element):
+        return []
+    try:
+        children = element.GetDependentElements(None)
+    except Exception:
+        return []
+    parts = []
+    for child in children:
+        cid = id_value(child)
+        if cid in own and cid != eid and cid not in parts:
+            parts.append(cid)
+    return parts
+
+
+def related_edited(DB, doc, own, reported_ids, progress=None, kept=None):
     """{reported id: [(edited id, relation)]} for elements in a Revit error that
     the command does not edit (own = {id: element} of the edited elements).
 
@@ -411,11 +503,15 @@ def related_edited(DB, doc, own, reported_ids, progress=None):
       stair of an edited stair run),
     - relation 'child': the reported element belongs to an edited element -
       its type, host, stair... (parent_ids, e.g. a door in an edited wall).
-    Only for a reported element that exists in the model and that neither
-    relation explains, the dependent elements of the edited elements are
-    searched (GetDependentElements of each edited element); with more than
-    SCAN_NOTICE edited elements its progress goes to progress(line).
-    Reported elements that are not in the local model are skipped."""
+    When the type of the reported element is edited, the type explains the
+    error: only the type is returned, the other related edited elements (host,
+    hosted elements...) go to kept[reported id] (when kept is a dict).
+    Only for a reported model element that neither relation explains, the
+    dependent elements of the edited elements are searched (GetDependentElements
+    of each edited element); with more than SCAN_NOTICE edited elements its
+    progress goes to progress(line). Reported elements that are not in the
+    local model or are not model elements (Project Information, location) are
+    not searched for."""
     found = {}
     unresolved = []
     for rid in reported_ids:
@@ -437,9 +533,18 @@ def related_edited(DB, doc, own, reported_ids, progress=None):
         for pid in parent_ids(reported):
             if pid in own and pid != rid and (pid, "child") not in related:
                 related.append((pid, "child"))
+        try:
+            type_id = _element_id_of(reported.GetTypeId())
+        except Exception:
+            type_id = None
+        if type_id is not None and (type_id, "child") in related:
+            others = [item for item in related if item != (type_id, "child")]
+            related = [(type_id, "child")]
+            if others and kept is not None:
+                kept[rid] = others
         if related:
             found[rid] = related
-        else:
+        elif is_model_element(DB, reported):
             unresolved.append(rid)
     if not unresolved:
         return found
@@ -462,26 +567,62 @@ def related_edited(DB, doc, own, reported_ids, progress=None):
     return found
 
 
+def _relation_reason(relation, eid, text):
+    if relation == "child":
+        return "refused by Revit at commit - its dependent element IDs {}: {}".format(eid, text)
+    return "refused by Revit at commit - it belongs to element IDs {}: {}".format(eid, text)
+
+
+def _dependent_entries(reported, related, kept, widened, refused):
+    """[(id, text)] of the reported elements that the command does not edit."""
+    entries = []
+    for eid, text in reported:
+        owners = [oid for oid, relation in related.get(eid, []) if relation == "child"]
+        members = [oid for oid, relation in related.get(eid, []) if relation == "parent"]
+        parts = []
+        if owners:
+            parts.append("belongs to edited elements IDs {} (left out)".format(ids_text(owners)))
+        if members:
+            parts.append("edited elements IDs {} belong to it (left out)".format(ids_text(members)))
+        others = [oid for oid, _relation in kept.get(eid, [])]
+        later = [oid for oid in others if oid in widened]
+        stayed = [oid for oid in others if oid not in refused]
+        if later:
+            parts.append("related edited elements IDs {} left out too - the second attempt that kept them was "
+                         "refused as well".format(ids_text(later)))
+        if stayed:
+            parts.append("related edited elements IDs {} kept - the edited type explains the error".format(
+                ids_text(stayed)))
+        entries.append((eid, "{} - {}".format(text, "; ".join(parts) or "does not belong to any edited element")))
+    return entries
+
+
 def run_with_retry(DB, doc, name, attempt, own_elements, whole_model=False, set_aside=None, progress=None):
     """Run attempt(excluded) in a transaction; excluded = {id: reason} of the
     edited elements to leave out (empty in the first attempt). attempt must
-    start from a clean state, it may be called twice. own_elements = the
-    elements that attempt may change.
+    start from a clean state, it may be called more than once. own_elements =
+    the elements that attempt may change.
 
     When Revit refuses the commit, the transaction is repeated ONCE (second
-    attempt) without the edited elements that its errors name and without the
-    edited elements related to the other elements it names (dependent or
-    parent elements, see related_edited; looked up after the first attempt was
-    rolled back, i.e. on the unchanged model). All reported elements that the
-    command does not edit are listed in TxResult.dependent. The second attempt
-    runs also when no edited element is left (it saves nothing, all_refused).
-
-    set_aside = (label, {id: reason}): edited elements to leave out when the
-    errors cannot be assigned to any edited element (e.g. the project location,
-    a special element); otherwise there is no second attempt and TxResult.no_retry
-    says why (whole_model: the advice for buttons that do not work on a
-    selection). There is no second attempt after a script error or a Pending
-    status. If the second attempt fails too, nothing is changed.
+    attempt) without:
+    - the edited elements that its errors name and their edited parts (their
+      GetDependentElements, e.g. the runs of a named stair; not for a type),
+    - the edited elements related to the other elements it names (dependent or
+      parent elements, see related_edited; looked up after the first attempt
+      was rolled back, i.e. on the unchanged model),
+    - set_aside = (label, {id: reason}): special edited elements (e.g. the
+      project location) when an element in the errors is related to no edited
+      element, or the errors name no edited element.
+    All reported elements that the command does not edit are listed in
+    TxResult.dependent. The second attempt runs also when no edited element is
+    left (it saves nothing, all_refused). When the edited type explains an
+    error and the second attempt is refused, it is repeated once more without
+    the other related edited elements too (TxResult.narrow / widened), so the
+    narrower choice never leaves the whole change unsaved.
+    Without anything to leave out there is no second attempt and
+    TxResult.no_retry says why (whole_model: the advice for buttons that do not
+    work on a selection). There is no second attempt after a script error or a
+    Pending status. If the second attempt fails too, nothing is changed.
     """
     first = run_transaction(DB, doc, name, lambda: attempt({}))
     if first.committed or first.exception is not None or first.outcome == "pending":
@@ -490,41 +631,46 @@ def run_with_retry(DB, doc, name, attempt, own_elements, whole_model=False, set_
     for element in own_elements:
         own.setdefault(id_value(element.Id), element)
     refused = {}
+    named = []     # [(id, Revit error)] edited elements in the errors (first error per element)
     reported = []  # [(id, Revit error)] elements in the errors that the command does not edit
     for text, ids in first.errors:
         for eid in ids:
             if eid in own:
                 if eid not in refused:
                     refused[eid] = "refused by Revit at commit: {}".format(text)
+                    named.append((eid, text))
             elif (eid, text) not in reported:
                 reported.append((eid, text))
-    related = related_edited(DB, doc, own, [eid for eid, _text in reported], progress) if reported else {}
-    dependent = []
+    # an edited element in the error: leave out also its edited parts (e.g. the runs of a named stair)
+    notice = progress is not None and len(named) > SCAN_NOTICE
+    if notice:
+        progress("Looking up the edited parts of {} edited elements named by Revit - this may take a "
+                 "while...".format(len(named)))
+    for done, (eid, text) in enumerate(named, 1):
+        for pid in edited_parts(DB, own, own[eid], eid):
+            if pid not in refused:
+                refused[pid] = _relation_reason("parent", eid, text)
+        if notice and (done % 5000 == 0 or done == len(named)):
+            progress("  ... {} of {} edited elements checked".format(done, len(named)))
+    kept = {}
+    related = related_edited(DB, doc, own, [eid for eid, _text in reported], progress, kept) if reported else {}
+    unrelated = False
     for eid, text in reported:
-        owners = [oid for oid, relation in related.get(eid, []) if relation == "child"]
-        members = [oid for oid, relation in related.get(eid, []) if relation == "parent"]
-        for oid in owners:
+        for oid, relation in related.get(eid, []):
             if oid not in refused:
-                refused[oid] = "refused by Revit at commit - its dependent element IDs {}: {}".format(eid, text)
-        for oid in members:
-            if oid not in refused:
-                refused[oid] = "refused by Revit at commit - it belongs to element IDs {}: {}".format(eid, text)
-        parts = []
-        if owners:
-            parts.append("belongs to edited elements IDs {} (left out)".format(ids_text(owners)))
-        if members:
-            parts.append("edited elements IDs {} belong to it (left out)".format(ids_text(members)))
-        dependent.append((eid, "{} - {}".format(text, "; ".join(parts) or "does not belong to any edited element")))
-    first.dependent = dependent
+                refused[oid] = _relation_reason(relation, eid, text)
+        if not related.get(eid):
+            unrelated = True
+    aside_ids = []
+    if set_aside is not None and (unrelated or not refused):
+        _label, aside = set_aside
+        for eid in sorted(aside):
+            if eid in own and eid not in refused:
+                refused[eid] = aside[eid]
+                aside_ids.append(eid)
     first.own_count = len(own)
-    aside_label = None
-    if not refused and set_aside is not None:
-        label, aside = set_aside
-        aside = dict((eid, reason) for eid, reason in aside.items() if eid in own)
-        if aside:
-            refused = aside
-            aside_label = label
     if not refused:
+        first.dependent = _dependent_entries(reported, related, kept, [], refused)
         if not reported:
             first.no_retry = NO_RETRY_NO_IDS
         elif whole_model:
@@ -533,11 +679,29 @@ def run_with_retry(DB, doc, name, attempt, own_elements, whole_model=False, set_
             first.no_retry = NO_RETRY_DEPENDENT
         return first
     second = run_transaction(DB, doc, name, lambda: attempt(dict(refused)))
+    narrow = None
+    widened = []
+    if not second.committed and second.exception is None and second.outcome != "pending" and kept:
+        wider = dict(refused)
+        for eid, text in reported:
+            for oid, relation in kept.get(eid, []):
+                if oid not in wider:
+                    wider[oid] = _relation_reason(relation, eid, text)
+                    widened.append(oid)
+        if widened:
+            narrow = second
+            refused = wider
+            second = run_transaction(DB, doc, name, lambda: attempt(dict(refused)))
+    dependent = _dependent_entries(reported, related, kept, widened, refused)
+    first.dependent = dependent
     second.first = first
     second.refused = refused
     second.dependent = dependent
     second.own_count = len(own)
-    second.set_aside = aside_label
+    second.set_aside = set_aside[0] if aside_ids else None
+    second.aside_ids = aside_ids
+    second.narrow = narrow
+    second.widened = widened
     return second
 
 
@@ -976,7 +1140,8 @@ def execute_plans(DB, doc, plans, tx_name, choose, show=None, whole_model=False,
     choose(message, details, options) -> chosen option (forms.alert with
     options=OVERWRITE_OPTIONS); anything else than OVERWRITE_ALL or FILL_ONLY
     cancels. show(line) prints the full list of overwrites before the question
-    (without links: show.text) and the progress of a long lookup.
+    (a Printer: with its own budget of PREVIEW_LINKS clickable IDs) and the
+    progress of a long lookup.
     whole_model: the button works on the whole model, not on a selection.
     set_aside: a plan whose writes are left out of the second attempt when
     Revit's error cannot be assigned to an edited element (see run_with_retry).
@@ -985,10 +1150,11 @@ def execute_plans(DB, doc, plans, tx_name, choose, show=None, whole_model=False,
     question = overwrite_question(plans)
     if question is not None:
         if show is not None:
-            plain = getattr(show, "text", show)  # many IDs: no links before the question
-            plain("Planned overwrites (old -> new), rarest first (IDs as text):")
+            # own small budget of links: the list stays clickable after Cancel, the report keeps its budget
+            preview = show.with_budget(PREVIEW_LINKS) if isinstance(show, Printer) else show
+            preview("Planned overwrites (old -> new), rarest first:")
             for line in plan_preview_lines(plans):
-                plain(line)
+                preview(line)
         answer = choose(question[0], question[1], list(OVERWRITE_OPTIONS))
         if answer == FILL_ONLY:
             for plan in plans:
@@ -1005,7 +1171,7 @@ def execute_plans(DB, doc, plans, tx_name, choose, show=None, whole_model=False,
 
     aside = None
     if set_aside is not None and set_aside.writes:
-        reason = ("left out of the second attempt - the Revit error does not name an edited element, "
+        reason = ("left out of the second attempt - the Revit error cannot be assigned to an edited element, "
                   "so {} was left out".format(set_aside.param_name))
         aside = (set_aside.param_name, dict((write.id, reason) for write in set_aside.writes))
     return run_with_retry(DB, doc, tx_name, attempt, own_elements, whole_model=whole_model, set_aside=aside,
