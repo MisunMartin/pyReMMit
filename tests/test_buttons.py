@@ -907,6 +907,30 @@ class LibraryTests(unittest.TestCase):
         element.add_param(fr.Parameter(world.doc, "IfcName", value))
         return element
 
+    def test_k5_1_named_level_or_non_model_element_keeps_its_dependent_elements(self):
+        """Revit names an edited level (also with a model category) or another edited element
+        that is not a model element: only that element is left out, not the edited elements
+        that depend on it (all elements on a level)."""
+        safe = self.lib()
+        for kind in ("level", "annotation"):
+            with self.subTest(kind=kind):
+                world = fr.World()
+                if kind == "level":
+                    named = fr.Level(world.doc, "1NP", 0.0, 0.0)
+                    named.Category = world.category("Levels")  # model category: only isinstance Level helps
+                    named.add_param(fr.Parameter(world.doc, "IfcName", None))
+                else:
+                    named = self.ifc_element(world, fr.Element, "grid", "Grids")
+                    named.Category.CategoryType = fr.CategoryType.Annotation
+                walls = [self.ifc_element(world, fr.Wall, "w", "Walls") for _ in range(40)]
+                for element in walls:
+                    world.add_dependent(named, element)
+                world.refuse_on_commit(named, "Owned by colleague")
+                plan, tx, out = self.write_plans(safe, world, [named] + walls)
+                self.assertTrue(tx.committed, out)
+                self.assertEqual(sorted(tx.refused), [named.Id.Value])
+                self.assertEqual([w.LookupParameter("IfcName").AsString() for w in walls], ["NEW"] * 40)
+
     def test_k4_1_named_edited_parent_leaves_out_its_edited_parts(self):
         """Revit names the edited stair also for the change of its edited run: the run is
         left out with the stair. A named edited type keeps its edited instances."""

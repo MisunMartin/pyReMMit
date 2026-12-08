@@ -12,36 +12,35 @@ The buttons that change the model use the shared library `lib/remmit_safe_edit.p
   deleted in the central model, member of a group, read-only parameter) are not written and are listed with their
   ID and the reason,
 - Revit may refuse the batch only when it is saved (commit), e.g. an element was borrowed by a colleague after the
-  last Reload Latest (the check before writing uses the locally cached status). Then nothing is changed and the
-  button repeats the change once, automatically, without the elements that Revit reported in the error
-  (`SECOND ATTEMPT`). So the other elements are changed only in the second attempt; the left-out elements are
-  listed with their ID and the Revit error (`refused by Revit at commit: …`). The changed parts of a reported
-  changed element are left out too (its `GetDependentElements`, e.g. a selected door in a selected wall: `… - it
-  belongs to element IDs <wall>`); not for a type, all its instances would drop out. Elements in the error that the
-  button does not change are listed separately (`dependent elements, parents`). For each of them the button checks
-  both directions: it belongs to a changed element – its type, host (a door in a wall), stair (a run), nested
-  family, sketch owner or the element of a tag (`refused by Revit at commit - its dependent element IDs …`) – or
-  a changed element belongs to it – `GetDependentElements` of the reported element, e.g. a changed run of
-  a reported stair (`… - it belongs to element IDs …`). The second attempt leaves out such related changed elements
-  too. When the type of the reported element is changed (the type change regenerated the element), only the type is
-  left out; the host of the element and the elements hosted in it are written (`related edited elements IDs … kept
-  - the edited type explains the error`). If Revit refuses that second attempt too, it is repeated once more
-  without them (`Second attempt that kept the related edited elements IDs … - Revit refused it too, so they were
-  left out as well:`); there is still one Undo step. The lookup starts from the reported elements (there are few of
-  them), after the first attempt was rolled back, on the unchanged model. Only a model element that neither
-  direction explains is searched for among the dependent elements of all changed elements; with more than 500
-  changed elements the output prints the progress (`Looking up the dependent elements of N edited elements …`,
-  `… N of N edited elements checked`; with more than 500 reported changed elements `Looking up the edited parts of
-  N edited elements named by Revit …`). Elements of the error that are not in the local model, and elements that
-  are not model elements (Project Information, project location, an element without a category or with
-  a non-model category), are not looked up (they stay listed). If the error names neither a changed nor a related
-  element, there is no second attempt and the output says so (`NO SECOND ATTEMPT: …`) with advice: for buttons
-  that work on the selection `Revit names elements joined or attached to the selection - Reload Latest, ask the
-  colleague to relinquish them or deselect joined elements.` (joined geometry, a wall attached to a roof…), for
-  buttons that work on the whole model (Level Stair Runs & Landings) `Reload Latest or ask the colleague to
-  relinquish them, then run again`. If Revit refuses all changed elements, the second attempt saves nothing
-  (`NOTHING WAS CHANGED: Revit refused the change because of all N edited elements`). If the second attempt fails
-  too, nothing is changed (`NOTHING WAS CHANGED`),
+  last Reload Latest (the check before writing uses the locally cached status). Then nothing is changed and the button
+  repeats the change once, automatically, without the elements that Revit reported in the error (`SECOND ATTEMPT`). So
+  the other elements are changed only in the second attempt; the left-out elements are listed with their ID and the
+  Revit error (`refused by Revit at commit: …`). The changed parts of a reported changed element are left out too (its
+  `GetDependentElements`, e.g. a selected door in a selected wall: `… - it belongs to element IDs <wall>`); not for a
+  type, a level or a non-model element, all instances of the type or all elements on the level would drop out.
+  Elements in the error that the button does not change are listed separately (`dependent elements, parents`). For
+  each of them the button checks both directions: it belongs to a changed element – its type, host (a door in a wall),
+  stair (a run), nested family, sketch owner or the element of a tag (`refused by Revit at commit - its dependent
+  element IDs …`) – or a changed element belongs to it – `GetDependentElements` of the reported element, e.g. a
+  changed run of a reported stair (`… - it belongs to element IDs …`). The second attempt leaves out such related
+  changed elements too. When the type of the reported element is changed (the type change regenerated the element),
+  only the type is left out; the host of the element and the elements hosted in it are written (`related edited
+  elements IDs … kept - the edited type explains the error`). If Revit refuses that second attempt too, it is repeated
+  once more without them (`Second attempt that kept the related edited elements IDs … - Revit refused it too, so they
+  were left out as well:`); there is still one Undo step. The lookup starts from the reported elements (there are few
+  of them), after the first attempt was rolled back, on the unchanged model. Only a model element that neither
+  direction explains is searched for among the dependent elements of all changed elements; with more than 500 changed
+  elements the output prints the progress (`Looking up the dependent elements of N edited elements …`, `… N of N
+  edited elements checked`; with more than 500 reported changed elements `Looking up the edited parts of N edited
+  elements named by Revit …`). Elements of the error that are not in the local model, and elements that are not model
+  elements (Project Information, project location, an element without a category or with a non-model category), are
+  not looked up (they stay listed). If the error names neither a changed nor a related element, there is no second
+  attempt and the output says so (`NO SECOND ATTEMPT: …`) with advice: for buttons that work on the selection `Revit
+  names elements joined or attached to the selection - Reload Latest, ask the colleague to relinquish them or deselect
+  joined elements.` (joined geometry, a wall attached to a roof…), for buttons that work on the whole model (Level
+  Stair Runs & Landings) `Reload Latest or ask the colleague to relinquish them, then run again`. If Revit refuses all
+  changed elements, the second attempt saves nothing (`NOTHING WAS CHANGED: Revit refused the change because of all N
+  edited elements`). If the second attempt fails too, nothing is changed (`NOTHING WAS CHANGED`),
 - existing (manual) values are overwritten only after one confirmation with three options: `Overwrite all`,
   `Fill only empty values, keep existing` (only empty values are filled; the kept values are listed under `Check:`
   with their ID) and `Cancel - change nothing`. The dialog shows the changes rarest first (manual values are at the
@@ -59,6 +58,19 @@ The buttons that change the model use the shared library `lib/remmit_safe_edit.p
   element kept its absolute elevation (`Level.ProjectElevation` + offset, and the bounding box); otherwise the
   element is rolled back and reported. Selected elements of another kind (e.g. walls for Floors Level) are listed
   with their ID as `not floors`.
+
+### Known limitations of the second attempt
+
+- Non-model elements that depend on a changed element (room and space tags, dimensions, a stair path) are not
+  looked up: they are listed under `dependent elements, parents` with `does not belong to any edited element`, and
+  there is no second attempt (`NO SECOND ATTEMPT`). Element tags (IndependentTag) are related to the tagged element.
+- The advice for buttons that work on the selection always says `joined or attached to the selection`, also when
+  Revit names another unrelated element. Reload Latest or asking the colleague to relinquish the elements helps
+  in that case too.
+- When Revit refuses a changed host when saving (a wall, a ceiling, a toposolid), its changed parts (doors,
+  windows, curtain panels, light fixtures, hosted elements) are not written either; each is listed with its ID and
+  the reason `it belongs to element IDs …`. For a refused level or type, the elements on the level and the
+  instances of the type are not left out.
 
 ## Automated tests (no Revit needed)
 
@@ -172,9 +184,10 @@ After a code change run pyRevit → Reload first.
    (the runs have a value other than the level, so they are changed). Expected: if Revit names the stair in the
    error, the runs and landings of stair 1 are listed under `NOT written:` with `it belongs to element IDs <stair>`,
    the stair is listed under `dependent elements, parents` with `edited elements IDs … belong to it (left out)`,
-   the other stairs are written and the dialog starts with `SECOND ATTEMPT`. If Revit names an element that is not
-   related to the stairs, the output says `NO SECOND ATTEMPT: … Reload Latest or ask the colleague to relinquish
-   them, then run again` (not `deselect`).
+   the other stairs are written and the output has the line `SECOND ATTEMPT: Revit refused the first attempt …`
+   (the button has no result dialog). If Revit names an element that is not related to the stairs, the output has
+   the line `NO SECOND ATTEMPT: … Reload Latest or ask the colleague to relinquish them, then run again` (not
+   `deselect`).
 8. **Long lookup (large model, if it happens):** when Revit names, with more than 500 changed elements, a model
    element that is not a type, host, stair or parent of the changed elements, the output prints `Looking up the
    dependent elements of N edited elements …` and `… N of N edited elements checked` before the second attempt;
@@ -191,4 +204,5 @@ After a code change run pyRevit → Reload first.
     and Synchronize without relinquishing. In copy A, without Reload Latest, select wall 1, its door and wall 2
     (with values to change) and run **Assign Storey**. Expected, if Revit names wall 1: wall 1 is listed under `NOT
     written:` with `refused by Revit at commit: …`, its door with `it belongs to element IDs <wall 1>`, wall 2 is
-    written and the dialog starts with `SECOND ATTEMPT`.
+    written and the output has the line `SECOND ATTEMPT: Revit refused the first attempt …` (the button has no
+    result dialog).

@@ -475,11 +475,20 @@ def is_model_element(DB, element):
         return True
 
 
+def is_level(DB, element):
+    cls = getattr(DB, "Level", None)
+    try:
+        return cls is not None and isinstance(element, cls)
+    except Exception:
+        return False
+
+
 def edited_parts(DB, own, element, eid):
     """Edited elements that belong to the edited element eid (its
-    GetDependentElements, e.g. the runs of a stair). None for a type: its
-    dependent elements are all its instances."""
-    if is_element_type(DB, element):
+    GetDependentElements, e.g. the runs of a stair). None for a type, a level
+    or another element that is not a model element: their dependent elements
+    are all their instances / all elements on the level."""
+    if is_element_type(DB, element) or is_level(DB, element) or not is_model_element(DB, element):
         return []
     try:
         children = element.GetDependentElements(None)
@@ -606,7 +615,8 @@ def run_with_retry(DB, doc, name, attempt, own_elements, whole_model=False, set_
     When Revit refuses the commit, the transaction is repeated ONCE (second
     attempt) without:
     - the edited elements that its errors name and their edited parts (their
-      GetDependentElements, e.g. the runs of a named stair; not for a type),
+      GetDependentElements, e.g. the runs of a named stair; not for a type,
+      a level or a non-model element),
     - the edited elements related to the other elements it names (dependent or
       parent elements, see related_edited; looked up after the first attempt
       was rolled back, i.e. on the unchanged model),
