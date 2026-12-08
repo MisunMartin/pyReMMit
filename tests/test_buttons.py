@@ -47,6 +47,15 @@ def alert_text(world):
     return "\n".join(msg for _title, msg in world.forms.alerts)
 
 
+def linked_ids(world):
+    """IDs in clickable links of the output window."""
+    return [eid for ids, _text in world.links for eid in ids]
+
+
+FILL_ONLY = 1  # answer = index of the option: overwrite all, fill only, cancel
+CANCEL = 2
+
+
 # ---------------------------------------------------------------------------
 # Change Level (PY-02, PY-05, PY-04)
 # ---------------------------------------------------------------------------
@@ -261,10 +270,99 @@ class ChangeLevelTests(unittest.TestCase):
             self.assertIn("have no", text)
         self.each(check, with_top=True)
 
+    def test_p9_3_second_attempt_without_refused_element(self):
+        """Revit refuses one element at commit (e.g. borrowed after the last reload):
+        the other element is saved in a second attempt, the refused one is listed."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            free = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            refused = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            world.refuse_on_commit(refused)
+            world.select(free, refused)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            self.assertEqual(free.get_Parameter(cfg.level_bip).AsElementId(), l2.Id)
+            self.assertEqual(refused.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertAlmostEqual(refused.get_Parameter(cfg.offset_bip).AsDouble(), 0.5)
+            self.assertRegex(out, r"refused by Revit at commit[^\n]*IDs {}".format(refused.Id.Value))
+            self.assertIn("SECOND ATTEMPT", alert_text(world))
+            self.assertEqual(len(world.doc.committed), 1)
+        self.each(check)
+
+    def test_p9_3_dependent_element_listed(self):
+        """The Revit error names also an element that the button does not edit."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            first = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            second = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            world.refuse_on_commit(first, "Hosted element is owned by colleague", report_ids=[first.Id.Value, 999999])
+            world.select(first, second)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            self.assertEqual(second.get_Parameter(cfg.level_bip).AsElementId(), l2.Id)
+            self.assertEqual(first.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertRegex(out, r"dependent elements[^\n]*\n[^\n]*Hosted element is owned by colleague[^\n]*"
+                                  r"IDs 999999")
+        self.each(check)
+
+    def test_p9_3_failed_second_attempt_changes_nothing(self):
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            first = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            second = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            world.refuse_on_commit(first)
+            world.refuse_on_commit(second, "Hosted element is owned by colleague", report_ids=[888888])
+            world.select(first, second)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            self.assertEqual(first.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertEqual(second.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            self.assertEqual(world.doc.committed, [])
+            self.assertIn("NOTHING WAS CHANGED", alert_text(world))
+            self.assertIn("not even in the second attempt", out)
+            self.assertIn("IDs 888888", out)
+        self.each(check)
+
+    def test_p9_3_dialog_at_most_5_lines(self):
+        """150 Revit errors: the dialog stays short, the errors are in the output window."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            element = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            world.select(element)
+            world.doc.commit_failures.append(
+                [(fr.FailureSeverity.Error, "error {}".format(i), [900000 + i]) for i in range(150)])
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            dialog = world.forms.alerts[-1][1]
+            self.assertLessEqual(len(dialog.splitlines()), 5)
+            self.assertIn("NOTHING WAS CHANGED", dialog)
+            self.assertIn("IDs 900149", out)
+        self.each(check)
+
+    def test_p9_9_ignored_elements_listed_with_clickable_ids(self):
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            element = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            other = fr.Grid(world.doc, "grid")
+            world.select(element, other)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            self.assertRegex(out, r"not {} \(1\): IDs {}".format(cfg.name, other.Id.Value))
+            self.assertIn(other.Id.Value, linked_ids(world))
+            self.assertIn(element.Id.Value, linked_ids(world))
+        self.each(check)
+
 
 # ---------------------------------------------------------------------------
 # Assign Storey and Level Stair Runs (PY-07, PY-04)
 # ---------------------------------------------------------------------------
+
+def storey_wall(world, category, level, value):
+    wall = fr.Wall(world.doc, "wall", category=category)
+    wall._level_id = level.Id
+    wall.add_param(fr.Parameter(world.doc, "IfcSpatialContainer", value))
+    return wall
+
 
 def storey_world():
     world = fr.World()
@@ -305,12 +403,14 @@ class AssignStoreyTests(unittest.TestCase):
         self.assertRegex(out, r"element type.*{}".format(a_type.Id.Value))
 
     def test_py04_failed_commit_is_not_reported_as_success(self):
+        """Revit error names only an element that the button does not write: no second attempt."""
         world, manual, empty, no_level, a_type = storey_world()
-        world.fail_next_commit(ids=[empty.Id.Value])
+        world.fail_next_commit(ids=[999999])
         out = run(world, ASSIGN_STOREY)
         self.assertIn("NOTHING WAS CHANGED", out)
         self.assertNotIn("Successfully", out)
         self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
+        self.assertRegex(out, r"dependent elements[^\n]*\n[^\n]*IDs 999999")
 
     def test_py04_borrowed_element_listed(self):
         world, manual, empty, no_level, a_type = storey_world()
@@ -318,6 +418,49 @@ class AssignStoreyTests(unittest.TestCase):
         out = run(world, ASSIGN_STOREY)
         self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
         self.assertRegex(out, r"borrowed by another user \(user3\).*{}".format(empty.Id.Value))
+
+    def test_p9_1_rare_manual_value_first_in_question(self):
+        """13 renamed types (2 elements each) and 1 manual value: the manual value is
+        not hidden under '... and N more', the question counts the different old values."""
+        world = fr.World()
+        walls = world.category("Walls")
+        level = world.level("1NP", 0.0)
+        elements = [storey_wall(world, walls, level, "TYPE_{}".format(i // 2)) for i in range(26)]
+        manual = storey_wall(world, walls, level, "IFCSITE")
+        world.select(*(elements + [manual]))
+        world.forms.answers = [False]
+        out = run(world, ASSIGN_STOREY)
+        text = alert_text(world)
+        self.assertIn("IfcSpatialContainer: 'IFCSITE' -> '1NP' (1x)", text)
+        self.assertIn("27 existing values will be OVERWRITTEN (14 different old values)", text)
+        self.assertLess(out.index("'IFCSITE'"), out.index("'TYPE_0'"))  # full list before the question
+        self.assertEqual(manual.LookupParameter("IfcSpatialContainer").AsString(), "IFCSITE")
+
+    def test_p9_2_fill_only_keeps_existing_values(self):
+        world, manual, empty, no_level, a_type = storey_world()
+        world.forms.answers = [FILL_ONLY]
+        out = run(world, ASSIGN_STOREY)
+        self.assertEqual(len(world.forms.options[0]), 3)
+        self.assertEqual(manual.LookupParameter("IfcSpatialContainer").AsString(), "IFCSITE")
+        self.assertEqual(empty.LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+        self.assertRegex(out, r"Check:\n\s+existing value kept: 'IFCSITE'[^\n]*IDs {}".format(manual.Id.Value))
+
+    def test_p9_2_cancel_option_changes_nothing(self):
+        world, manual, empty, no_level, a_type = storey_world()
+        world.forms.answers = [CANCEL]
+        out = run(world, ASSIGN_STOREY)
+        self.assertEqual(manual.LookupParameter("IfcSpatialContainer").AsString(), "IFCSITE")
+        self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
+        self.assertIn("CANCELLED", out)
+
+    def test_p9_3_second_attempt_writes_the_others(self):
+        world, manual, empty, no_level, a_type = storey_world()
+        world.refuse_on_commit(empty)
+        out = run(world, ASSIGN_STOREY)
+        self.assertEqual(manual.LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+        self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
+        self.assertIn("SECOND ATTEMPT", out)
+        self.assertRegex(out, r"NOT written:\n\s+refused by Revit at commit[^\n]*IDs {}".format(empty.Id.Value))
 
 
 def stairs_world():
@@ -390,8 +533,8 @@ def shared_world():
 
 
 def bound_names(world, name):
-    binding = world.doc.ParameterBindings.get_Item(fr.ExternalDefinition(name))
-    return sorted(c.Name for c in binding.Categories) if binding else []
+    entry = world.doc.ParameterBindings._map.get(name)
+    return sorted(c.Name for c in entry[1].Categories) if entry else []
 
 
 class SharedParametersTests(unittest.TestCase):
@@ -430,6 +573,38 @@ class SharedParametersTests(unittest.TestCase):
         self.assertIn("NOTHING WAS CHANGED", out)
         self.assertEqual(bound_names(world, "IfcName"), ["Rebar", "Walls"])
         self.assertEqual(world.app.SharedParametersFilename, "C:/original/shared.txt")
+
+    def test_p9_6_existing_binding_found_by_guid(self):
+        """get_Item(definition from the file) does not find the existing binding: it is
+        found through the shared parameter GUID and extended (ReInsert), never inserted again
+        (Insert of a bound parameter posts an error that rolls everything back)."""
+        world, wall, bar, doors = shared_world()
+        world.doc.ParameterBindings.match_external = False
+        out = run(world, SHARED_PARAMS)
+        self.assertNotIn("NOTHING WAS CHANGED", out)
+        self.assertEqual(bound_names(world, "IfcName"), ["Doors", "Rebar", "Toposolid", "Walls"])
+        self.assertEqual(bar.LookupParameter("IfcName").AsString(), "R")
+        self.assertNotIn(("Insert", "IfcName"), world.doc.ParameterBindings.calls)
+        self.assertIn(("ReInsert", "IfcName"), world.doc.ParameterBindings.calls)
+
+    def test_p9_6_other_parameter_with_same_name_not_changed(self):
+        world, wall, bar, doors = shared_world()
+        category_set = fr.CategorySet()
+        category_set.Insert(world.categories["Walls"])
+        world.doc.ParameterBindings.bind_initial("IfcDescription", fr.InstanceBinding(category_set), guid=None)
+        out = run(world, SHARED_PARAMS)
+        self.assertNotIn("NOTHING WAS CHANGED", out)
+        self.assertIn("NOT CHANGED 'IfcDescription': another parameter named 'IfcDescription'", out)
+        self.assertEqual(bound_names(world, "IfcDescription"), ["Walls"])
+        self.assertNotIn(("Insert", "IfcDescription"), world.doc.ParameterBindings.calls)
+
+    def test_p9_3_error_dialog_at_most_5_lines(self):
+        world, wall, bar, doors = shared_world()
+        world.doc.commit_failures.append(
+            [(fr.FailureSeverity.Error, "error {}".format(i), [900000 + i]) for i in range(40)])
+        out = run(world, SHARED_PARAMS)
+        self.assertLessEqual(len(world.task_dialogs[-1][1].splitlines()), 5)
+        self.assertIn("IDs 900039", out)
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +646,29 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(safe.classify_change(None, "A"), "fill")
         self.assertEqual(safe.classify_change("A", "A"), "same")
         self.assertEqual(safe.classify_change("IFCSITE", "1NP"), "overwrite")
+
+    def test_p9_9_ids_separated_by_semicolon(self):
+        """Text that can be pasted into Revit Manage > Select by ID."""
+        safe = self.lib()
+        self.assertEqual(safe.ids_text([1001, 1002]), "1001; 1002")
+
+    def test_p9_9_printer_links_ids_in_batches(self):
+        safe = self.lib()
+        world = fr.World()
+        ids = list(range(1001, 1121))  # 120 IDs -> links of 50, 50 and 20 IDs
+        line = safe.Printer(fr.Output(), fr).format("Walls (120): IDs " + safe.ids_text(ids))
+        self.assertEqual([len(link_ids) for link_ids, _text in world.links], [50, 50, 20])
+        self.assertEqual(world.links[0][1], safe.ids_text(ids[:50]))
+        self.assertEqual(line, "Walls (120): IDs " + safe.ids_text(ids))  # fake link text = its title
+        self.assertEqual(safe.Printer().format("IDs 1; 2"), "IDs 1; 2")  # no output window: plain text
+
+    def test_p9_3_dialog_text_is_short(self):
+        safe = self.lib()
+        text = safe.dialog_text(["line {}".format(i) for i in range(150)] + ["x" * 500])
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertIn("147 more lines", lines[-1])
+        self.assertTrue(all(len(line) <= 160 for line in lines))
 
     def test_fallback_import_path_points_to_lib(self):
         """Every script that imports the library finds it also without pyRevit's lib path."""

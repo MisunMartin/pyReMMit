@@ -7,7 +7,7 @@ import sys
 from collections import Counter
 
 from Autodesk.Revit.DB import *
-from pyrevit import DB, forms
+from pyrevit import DB, forms, script
 
 try:
     import remmit_safe_edit as safe
@@ -31,10 +31,16 @@ def get_levels():
 
 
 def get_selected_floors():
-    """Selected floors and the number of other selected elements."""
-    elements = [doc.GetElement(elid) for elid in uidoc.Selection.GetElementIds()]
-    floors = [el for el in elements if isinstance(el, Floor)]
-    return floors, len(elements) - len(floors)
+    """Selected floors and the IDs of the other selected elements (ignored)."""
+    floors = []
+    ignored = []
+    for elid in uidoc.Selection.GetElementIds():
+        el = doc.GetElement(elid)
+        if isinstance(el, Floor):
+            floors.append(el)
+        else:
+            ignored.append(safe.id_value(elid))
+    return floors, ignored
 
 
 def get_most_common_level(floors):
@@ -82,9 +88,10 @@ def main():
 
     summary, details = safe.level_report(KIND, [step], tx, skipped, ignored, "not floors")
     if details:
-        print(TITLE)
+        show = safe.Printer(script.get_output(), DB)
+        show(TITLE)
         for line in details:
-            print(line)
+            show(line)
     forms.alert(summary, title=TITLE)
 
 

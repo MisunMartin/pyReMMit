@@ -185,6 +185,8 @@ class Transaction(object):
         if self.doc.tx_open:
             raise Exception("A transaction is already open")
         self.doc.tx_open = True
+        self.doc.touched = []
+        self.doc.posted = []
         self._mark = len(self.doc.journal)
         self._status = TransactionStatus.Started
         self._options = FailureHandlingOptions()
@@ -204,7 +206,12 @@ class Transaction(object):
     def Commit(self):
         if self._status != TransactionStatus.Started:
             raise Exception("Transaction is not started")
-        failures = self.doc.commit_failures.pop(0) if self.doc.commit_failures else []
+        failures = list(self.doc.commit_failures.pop(0)) if self.doc.commit_failures else []
+        failures.extend(self.doc.posted)  # errors posted by API calls (e.g. BindingMap.Insert)
+        touched = set(self.doc.touched)
+        for element_id, text, report_ids in self.doc.refusals:
+            if element_id in touched:  # Revit refuses this element at commit (e.g. borrowed meanwhile)
+                failures.append((FailureSeverity.Error, text, list(report_ids)))
         if failures:
             if self._options.preprocessor is not None:
                 self.doc.preprocessed.append(self._options.preprocessor.PreprocessFailures(FailuresAccessor(failures)))
@@ -303,7 +310,10 @@ class Document(object):
         self._next_id = 1000
         self.journal = []
         self.tx_open = False
-        self.commit_failures = []
+        self.commit_failures = []   # [[(severity, text, ids)]] one list per commit
+        self.refusals = []          # [(element id, text, reported ids)] refused when the element was changed
+        self.touched = []           # ids of elements changed in the open transaction
+        self.posted = []            # failures posted in the open transaction
         self.committed = []
         self.preprocessed = []
         self.subtransactions = 0
@@ -334,6 +344,10 @@ class Document(object):
     def rollback_to(self, mark):
         while len(self.journal) > mark:
             self.journal.pop()()
+
+    def touch(self, element_id):
+        self.touched.append(element_id)
+        self.record(lambda: self.touched.pop())
 
     def add(self, element, journal):
         self.elements[element.Id.Value] = element
@@ -371,6 +385,7 @@ class Parameter(object):
         self.read_only = read_only
         self.accept = accept
         self.StorageType = storage or StorageType.String
+        self.owner = None  # element, set by Element.add_param
 
     @property
     def IsReadOnly(self):
@@ -403,6 +418,8 @@ class Parameter(object):
         old = self._value
         self.doc.record(lambda: setattr(self, "_value", old))
         self._value = value
+        if self.owner is not None:
+            self.doc.touch(self.owner.Id.Value)
         return True
 
 
@@ -422,6 +439,7 @@ class Element(object):
         doc.add(self, journal)
 
     def add_param(self, param, bip=None):
+        param.owner = self
         if bip is not None:
             self._by_bip[bip] = param
         self._by_name[param.Definition.Name] = param
@@ -585,6 +603,7 @@ class SiteLocation(Element):
         old = getattr(self, attr)
         self.doc.record(lambda: setattr(self, attr, old))
         setattr(self, attr, value)
+        self.doc.touch(self.Id.Value)
 
     Latitude = property(lambda self: self._lat, lambda self, v: self._set("_lat", v))
     Longitude = property(lambda self: self._lon, lambda self, v: self._set("_lon", v))
@@ -634,9 +653,11 @@ class TypeBinding(object):
 
 
 class InternalDefinition(Definition):
-    def __init__(self, doc, name):
+    def __init__(self, doc, name, guid=None):
         Definition.__init__(self, name)
         self.doc = doc
+        self.GUID = guid  # shared parameter GUID (None = project parameter)
+        self.Id = ElementId(doc.new_id())
 
     def SetAllowVaryBetweenGroups(self, doc, value):
         doc.vary_set.append(self.Name)
@@ -646,6 +667,27 @@ class ExternalDefinition(Definition):
     def __init__(self, name, guid=None):
         Definition.__init__(self, name)
         self.GUID = guid
+
+
+def shared_guid(name):
+    """GUID of a definition in the fake shared parameter files."""
+    return "guid-" + name
+
+
+class SharedParameterElement(object):
+    def __init__(self, definition):
+        self._definition = definition
+        self.GuidValue = definition.GUID
+
+    def GetDefinition(self):
+        return self._definition
+
+    @staticmethod
+    def Lookup(doc, guid):
+        for internal, _binding in doc.ParameterBindings._map.values():
+            if internal.GUID is not None and internal.GUID == guid:
+                return SharedParameterElement(internal)
+        return None
 
 
 class ForwardIterator(object):
@@ -676,13 +718,26 @@ class BindingMap(object):
         self.calls = []
         self.insert_result = True
         self.reinsert_result = True
+        self.match_external = True  # False: get_Item does not find a binding by a definition from the file
+
+    def _bound_name(self, definition, lookup=False):
+        """Name of the binding that belongs to the definition, None if it is not bound."""
+        entry = self._map.get(definition.Name)
+        if entry is None:
+            return None
+        if lookup and isinstance(definition, ExternalDefinition) and not self.match_external:
+            return None
+        guid = getattr(definition, "GUID", None)
+        if guid is not None and guid != entry[0].GUID:
+            return None  # another parameter with the same name (other GUID or a project parameter)
+        return definition.Name
 
     def get_Item(self, definition):
-        entry = self._map.get(definition.Name)
-        return entry[1] if entry else None
+        name = self._bound_name(definition, lookup=True)
+        return self._map[name][1] if name else None
 
     def Contains(self, definition):
-        return definition.Name in self._map
+        return self._bound_name(definition, lookup=True) is not None
 
     def _set(self, name, entry):
         old = self._map.get(name)
@@ -715,15 +770,21 @@ class BindingMap(object):
 
     def Insert(self, definition, binding, group=None):
         self.calls.append(("Insert", definition.Name))
-        if not self.insert_result or definition.Name in self._map:
+        if definition.Name in self._map:
+            # Revit API: "If the parameter binding already exists, post an error and return false"
+            self.doc.posted.append((FailureSeverity.Error, "Parameter '{}' is already bound".format(definition.Name),
+                                    []))
             return False
-        self._set(definition.Name, (InternalDefinition(self.doc, definition.Name), binding))
+        if not self.insert_result:
+            return False
+        self._set(definition.Name, (InternalDefinition(self.doc, definition.Name, getattr(definition, "GUID", None)),
+                                    binding))
         self._sync_params(definition.Name, binding)
         return True
 
     def ReInsert(self, definition, binding, group=None):
         self.calls.append(("ReInsert", definition.Name))
-        if not self.reinsert_result or definition.Name not in self._map:
+        if not self.reinsert_result or self._bound_name(definition) is None:
             return False
         self._set(definition.Name, (self._map[definition.Name][0], binding))
         self._sync_params(definition.Name, binding)
@@ -740,15 +801,17 @@ class BindingMap(object):
     def ForwardIterator(self):
         return ForwardIterator(list(self._map.values()))
 
-    def bind_initial(self, name, binding):
-        """Test setup: existing binding (outside of a transaction)."""
-        self._map[name] = (InternalDefinition(self.doc, name), binding)
+    def bind_initial(self, name, binding, guid="same"):
+        """Test setup: existing binding (outside of a transaction). guid: 'same' = the
+        GUID of the fake shared parameter files, None = project parameter, or another GUID."""
+        self._map[name] = (InternalDefinition(self.doc, name, shared_guid(name) if guid == "same" else guid),
+                           binding)
 
 
 class DefinitionGroup(object):
     def __init__(self, name, names=()):
         self.Name = name
-        self.Definitions = Definitions([ExternalDefinition(n) for n in names])
+        self.Definitions = Definitions([ExternalDefinition(n, shared_guid(n)) for n in names])
 
 
 class Definitions(object):
@@ -992,14 +1055,27 @@ class RevitHost(object):
 
 class Forms(object):
     def __init__(self):
-        self.alerts = []
-        self.answers = []     # answers for yes/no alerts, default True
+        self.alerts = []      # [(title, message + sub message)]
+        self.options = []     # options (command links) of each alert, None = buttons
+        self.answers = []     # answers for yes/no alerts and options, default True (= first option);
+        #                       for options also False (dialog closed), an index or the option text
         self.choices = []     # answers for ask_for_one_item, default = default
         self.asked = []
         self.save_path = None
 
-    def alert(self, msg, title=None, yes=False, no=False, exitscript=False, **kwargs):
-        self.alerts.append((title, msg))
+    def alert(self, msg, title=None, sub_msg=None, yes=False, no=False, options=None, exitscript=False,
+              **kwargs):
+        self.alerts.append((title, msg + ("\n" + sub_msg if sub_msg else "")))
+        self.options.append(list(options) if options else None)
+        if options:
+            answer = self.answers.pop(0) if self.answers else True
+            if answer is True:
+                return options[0]
+            if answer is False:
+                return False
+            if isinstance(answer, int):
+                return options[answer]
+            return answer
         answer = True
         if yes or no:
             answer = self.answers.pop(0) if self.answers else True
@@ -1023,7 +1099,11 @@ class Output(object):
         print(text)
 
     def linkify(self, ids, title=None):
-        return str(ids)
+        """Records the link; returns its visible text (title)."""
+        if isinstance(ids, ElementId):
+            ids = [ids]
+        World.current.links.append(([i.Value for i in ids], title))
+        return title if title is not None else str([i.Value for i in ids])
 
 
 class Logger(object):
@@ -1142,6 +1222,7 @@ class World(object):
         self.uidoc = UIDocument(self.doc)
         self.forms = Forms()
         self.posted = []
+        self.links = []  # [(ids, text)] clickable links in the output window
         self.task_dialogs = []
         self.task_dialog_result = TaskDialogResult.Cancel
         self.stdout = ""
@@ -1178,13 +1259,20 @@ class World(object):
                          severity=None):
         self.doc.commit_failures.append([(severity or FailureSeverity.Error, text, list(ids))])
 
+    def refuse_on_commit(self, element, text="Can't edit the element, it is owned by colleague", report_ids=None):
+        """Revit refuses every commit that changes this element (e.g. it was borrowed
+        after the last reload, so the check before the transaction did not see it).
+        report_ids: IDs in the Revit error, default the element itself."""
+        ids = [element.Id.Value] if report_ids is None else list(report_ids)
+        self.doc.refusals.append((element.Id.Value, text, ids))
+
     # --- fake modules ---
     def modules(self):
         db = types.ModuleType("Autodesk.Revit.DB")
         names = dict((k, v) for k, v in globals().items() if not k.startswith("_"))
         for key in ("World", "Forms", "Output", "Logger", "PyRevitTransaction", "HostApp", "RevitHost",
                     "UIDocument", "UIApplication", "Selection", "TaskDialog", "RevitCommandId",
-                    "Schema", "SchemaBuilder", "Entity", "DataStorage",
+                    "Schema", "SchemaBuilder", "Entity", "DataStorage", "shared_guid",
                     "io", "os", "runpy", "sys", "types", "redirect_stdout"):
             names.pop(key, None)
         db.__dict__.update(names)

@@ -1,7 +1,7 @@
 import os
 import sys
 
-from pyrevit import revit, DB, forms
+from pyrevit import revit, DB, forms, script
 
 try:
     import remmit_safe_edit as safe
@@ -77,17 +77,16 @@ def main():
         safe.plan_value(DB, doc, plan, element, category_name(element),
                         element.LookupParameter(PARAM_NAME), level_name)
 
-    tx, cancelled = safe.execute_plans(
-        DB, doc, [plan], TITLE,
-        confirm=lambda text: forms.alert(text, title=TITLE, yes=True, no=True),
-        show=print_line)
+    show = safe.Printer(script.get_output(), DB)
+    tx, cancelled = safe.execute_plans(DB, doc, [plan], TITLE, choose=ask, show=show)
 
     for line in safe.plans_report_lines([plan], tx, cancelled):
-        print_line(line)
+        show(line)
 
 
-def print_line(line):
-    print(line)
+def ask(message, details, options):
+    """One confirmation before existing values are overwritten (three options)."""
+    return forms.alert(message, title=TITLE, sub_msg=details, options=options)
 
 
 if __name__ == "__main__":

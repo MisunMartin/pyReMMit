@@ -8,7 +8,7 @@ import sys
 from collections import Counter
 
 from Autodesk.Revit.DB import *
-from pyrevit import DB, forms
+from pyrevit import DB, forms, script
 
 try:
     import remmit_safe_edit as safe
@@ -34,12 +34,17 @@ def get_levels():
 
 
 def get_selected_stairs():
-    """Selected stairs (category Stairs) and the number of other selected elements."""
+    """Selected stairs (category Stairs) and the IDs of the other selected elements (ignored)."""
     stairs_category_id = safe.id_value(ElementId(BuiltInCategory.OST_Stairs))
-    elements = [doc.GetElement(elid) for elid in uidoc.Selection.GetElementIds()]
-    stairs = [el for el in elements
-              if el.Category is not None and safe.id_value(el.Category.Id) == stairs_category_id]
-    return stairs, len(elements) - len(stairs)
+    stairs = []
+    ignored = []
+    for elid in uidoc.Selection.GetElementIds():
+        el = doc.GetElement(elid)
+        if el is not None and el.Category is not None and safe.id_value(el.Category.Id) == stairs_category_id:
+            stairs.append(el)
+        else:
+            ignored.append(safe.id_value(elid))
+    return stairs, ignored
 
 
 def get_most_common_level(stairs):
@@ -113,9 +118,10 @@ def main():
 
     summary, details = safe.level_report(KIND, steps, tx, skipped, ignored, "not stairs")
     if details:
-        print(TITLE)
+        show = safe.Printer(script.get_output(), DB)
+        show(TITLE)
         for line in details:
-            print(line)
+            show(line)
     forms.alert(summary, title=TITLE)
 
 

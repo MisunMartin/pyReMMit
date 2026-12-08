@@ -8,13 +8,27 @@ The buttons that change the model use the shared library `lib/remmit_safe_edit.p
 
 - success is reported only after Revit returned `TransactionStatus.Committed`; otherwise the output says
   `NOTHING WAS CHANGED` with the reason reported by Revit,
-- elements that cannot be changed (borrowed by another user, changed or deleted in the central model, member of
-  a group, read-only parameter) are listed with their ID and the reason; the other elements are changed,
-- existing (manual) values are overwritten only after one confirmation that lists `old -> new`;
-  "No" = nothing is changed,
+- elements that cannot be changed according to the check before writing (borrowed by another user, changed or
+  deleted in the central model, member of a group, read-only parameter) are not written and are listed with their
+  ID and the reason,
+- Revit may refuse the batch only when it is saved (commit), e.g. an element was borrowed by a colleague after the
+  last Reload Latest (the check before writing uses the locally cached status). Then nothing is changed and the
+  button repeats the change once, automatically, without the elements that Revit reported in the error
+  (`SECOND ATTEMPT`). So the other elements are changed only in the second attempt; the left-out elements are
+  listed with their ID and the Revit error (`refused by Revit at commit: …`). Elements in the error that the button
+  does not change (dependent elements) are listed separately (`dependent elements`). If the error names no changed
+  element, or the second attempt fails too, nothing is changed (`NOTHING WAS CHANGED`),
+- existing (manual) values are overwritten only after one confirmation with three options: `Overwrite all`,
+  `Fill only empty values, keep existing` (only empty values are filled; the kept values are listed under `Check:`
+  with their ID) and `Cancel - change nothing`. The dialog shows the changes rarest first (manual values are at the
+  top) and the number of different old values; the full list with IDs is printed before the question,
+- the result dialog has at most 5 lines, the details are in the output window. IDs in the output are clickable
+  (they select the elements in Revit, 50 per link) and separated by `; ` – they can be copied to Manage → Select
+  by ID,
 - Change Level changes all level constraints of one element in one SubTransaction and checks afterwards that the
   element kept its absolute elevation (`Level.ProjectElevation` + offset, and the bounding box); otherwise the
-  element is rolled back and reported.
+  element is rolled back and reported. Selected elements of another kind (e.g. walls for Floors Level) are listed
+  with their ID as `not floors`.
 
 ## Automated tests (no Revit needed)
 
@@ -43,6 +57,9 @@ After a code change run pyRevit → Reload first.
 4. Expected: output `UPDATED instance parameter: IfcName - added categories: Doors; all N existing categories kept`;
    in Project Parameters `IfcName` still has the added category and the element still has `IfcName` = `TEST`.
 5. A parameter bound as a type parameter instead of an instance parameter is not changed: output `NOT CHANGED '…'`.
+6. The existing binding is looked up before writing (also by the GUID of the shared parameter), so a bound
+   parameter is only extended (ReInsert), never inserted again. A project parameter or another shared parameter
+   with the same name is not changed: output `NOT CHANGED '…': another parameter named '…' is already bound …`.
 
 ### Change Level uses Project Elevation (PY-02)
 
@@ -53,7 +70,7 @@ After a code change run pyRevit → Reload first.
 3. Run **Floors Level** and choose level 2.
 4. Expected: the level list is sorted by the real elevation (highest first); the floor has Level = level 2, the
    offset changed by the difference of the level elevations and Elevation at Top / Spot Elevation is the same as
-   before; dialog `1 floors: Level changed to '…'`.
+   before; dialog `floors Level -> '…': 1 changed`.
 5. Repeat with Ceilings, Roofs, Walls (also "Change top constraint") and Stairs (also "Change Top Level").
 
 ### An element that would move or is refused by Revit is rolled back (PY-05)
@@ -70,7 +87,7 @@ After a code change run pyRevit → Reload first.
 
 1. **Group:** put a floor into a model group; select it (Tab) together with a free floor and run **Floors Level**.
    Expected: the free floor is changed, the floor in the group is not and the output lists it:
-   `member of group ID … (1): IDs …`; dialog `1 floors skipped - cannot be edited (see output)`.
+   `member of group ID … (1): IDs …`; dialog `Not edited: 1 skipped - cannot be edited.`
 2. **Borrowed element (workshared):** in local copy B change a wall (the element gets borrowed) and do not
    synchronize. In local copy A select it and run **Walls Level**. Expected: `borrowed by another user (<user B>)`
    with the ID; the wall is not changed.
@@ -81,8 +98,27 @@ After a code change run pyRevit → Reload first.
 
 1. **Assign Storey:** on one wall set `IfcSpatialContainer` = `IFCSITE` manually. Select it with other walls (also
    one without a level, if there is one) and run the button.
-   Expected: one dialog `1 existing values will be OVERWRITTEN: IfcSpatialContainer: 'IFCSITE' -> '…' (1x)`.
-   **No** → output `CANCELLED … nothing was changed`, the value stays `IFCSITE`. Run again and **Yes** → output
-   `Overwritten values (old -> new): 'IFCSITE' -> '…': IDs …` and the list of skipped elements with the reason.
+   Expected: one dialog `1 existing values will be OVERWRITTEN (1 different old values).` with the line
+   `IfcSpatialContainer: 'IFCSITE' -> '…' (1x)` and three options.
+   **Cancel - change nothing** → output `CANCELLED … nothing was changed`, the value stays `IFCSITE`.
+   **Fill only empty values, keep existing** → empty values are filled, `IFCSITE` stays and is listed under
+   `Check:` as `existing value kept: 'IFCSITE' (not changed to '…') (1): IDs …`.
+   **Overwrite all** → output `Overwritten values (old -> new): 'IFCSITE' -> '…': IDs …` and the list of skipped
+   elements with the reason.
 2. **Level Stair Runs & Landings:** the same with a manual value on a stair run; a stair without Base Level and
    components without the parameter are listed in the output with the ID and the reason.
+
+### Second attempt and clickable IDs
+
+1. **Second attempt (workshared, two local copies A and B):** in copy B change wall 2 (it gets borrowed) and
+   Synchronize with Central without relinquishing borrowed elements. In copy A, **without Reload Latest**, select
+   walls 1 and 2 and run **Walls Level**. Expected: wall 1 is changed. Wall 2 is either listed under
+   `NOT changed - left out of the second attempt:` with `refused by Revit at commit: …` and the dialog starts with
+   `SECOND ATTEMPT` (Revit refused it only when saving), or under `Skipped …` with `borrowed by another user (…)`
+   (the check before writing found it). In both cases wall 2 is unchanged. You can try the same with
+   **Assign Storey** (wall 2 is listed under `NOT written:`).
+2. **Result dialog:** the dialog after Change Level has at most 5 lines; ID lists are only in the output window.
+3. **Clickable IDs:** click an ID in the output (e.g. under `Overwritten values` or `Selected elements ignored`) –
+   Revit selects the elements. Copy the link text to Manage → Select by ID – the elements are found.
+4. **Selected elements of another kind:** select a floor and a wall and run **Floors Level**. Expected: output
+   `Selected elements ignored, nothing changed on them:` / `not floors (1): IDs <wall>`.

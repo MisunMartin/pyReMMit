@@ -3,7 +3,7 @@ import os
 import sys
 from Autodesk.Revit.DB import *
 from Autodesk.Revit.UI import *
-from pyrevit import DB
+from pyrevit import DB, script
 
 try:
     import remmit_safe_edit as safe
@@ -183,7 +183,13 @@ def bind_parameter(param_def, binding_type, target_categories, messages):
     Returns True when the parameter is bound."""
     param_name = param_def.Name
     bindings = doc.ParameterBindings
-    existing_binding = bindings.get_Item(param_def)
+    # Look the binding up BEFORE Insert: Insert of a bound parameter posts an error
+    # and the error rolls back the whole transaction
+    key, existing_binding, conflict = safe.find_binding(DB, doc, param_def)
+    if conflict:
+        messages.append("NOT CHANGED '{}': {} - check it in Manage > Project Parameters".format(
+            param_name, conflict))
+        return False
     existing_categories = list(existing_binding.Categories) if existing_binding is not None else []
     existing_ids = category_ids(existing_categories)
     action, added_ids = safe.plan_binding(binding_kind(existing_binding), binding_type,
@@ -206,15 +212,15 @@ def bind_parameter(param_def, binding_type, target_categories, messages):
                    else app.Create.NewInstanceBinding(category_set))
 
     if action == "insert":
-        ok = bindings.Insert(param_def, new_binding, GroupTypeId.Ifc)
+        ok = bindings.Insert(key, new_binding, GroupTypeId.Ifc)
     else:
-        ok = bindings.ReInsert(param_def, new_binding, GroupTypeId.Ifc)
+        ok = bindings.ReInsert(key, new_binding, GroupTypeId.Ifc)
     if not ok:
         messages.append("FAILED '{}': Revit did not accept the binding ({} returned False) - "
                         "binding not changed".format(param_name, "Insert" if action == "insert" else "ReInsert"))
         return existing_binding is not None
 
-    now_binding = bindings.get_Item(param_def)
+    _key, now_binding, _conflict = safe.find_binding(DB, doc, key)
     now_ids = set(category_ids(now_binding.Categories)) if now_binding is not None else set()
     lost = [c.Name for c in existing_categories if safe.id_value(c.Id) not in now_ids]
     if lost:
@@ -285,21 +291,22 @@ def add_shared_parameters(shared_params_file, target_params, binding_type):
 
         tx = safe.run_transaction(DB, doc, "Add/Update Shared Parameters", work)
 
+        show = safe.Printer(script.get_output(), DB)
         if tx.committed:
             for message in messages:
-                print(message)
+                show(message)
             if unavailable:
-                print("Categories not available in this model (not bound): {}".format(", ".join(unavailable)))
+                show("Categories not available in this model (not bound): {}".format(", ".join(unavailable)))
             for line in tx.warning_lines():
-                print(line)
+                show(line)
         else:
             for line in tx.failure_lines():
-                print(line)
+                show(line)
             if messages:
-                print("Planned, but NOT saved:")
+                show("Planned, but NOT saved:")
                 for message in messages:
-                    print("  " + message)
-            TaskDialog.Show("Error", "\n".join(tx.failure_lines()))
+                    show("  " + message)
+            TaskDialog.Show("Error", safe.dialog_text(tx.failure_lines()))
 
     finally:
         # --- REVERT TO ORIGINAL SHARED PARAMETER FILE ---
