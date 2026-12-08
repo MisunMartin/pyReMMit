@@ -11,8 +11,9 @@ Rules:
 - every element that was not changed is listed with its ID and the reason,
 - existing non-empty values are overwritten only after one confirmation
   (overwrite all / fill only empty values / cancel),
-- when Revit refuses the commit because of some of the edited elements, the
-  change is repeated once without them; if that fails too, nothing is changed,
+- when Revit refuses the commit because of some of the edited elements (or of
+  their dependent elements), the change is repeated once without them; if that
+  fails too, nothing is changed,
 - a level change must keep the absolute elevation of the element, otherwise
   the change of that element is rolled back.
 """
@@ -21,6 +22,7 @@ import re
 FT_TO_MM = 304.8
 ELEVATION_TOL_FT = 0.0001  # 0.03 mm
 LINK_BATCH = 50      # IDs per clickable link (a pyRevit link is a URL, max. ~2000 characters)
+LINK_LIMIT = 1000    # clickable IDs per line, more IDs are printed as text (a link is ~60 characters of HTML per ID)
 DIALOG_LINES = 5     # lines of a result dialog, the rest is in the output window
 DIALOG_WIDTH = 160   # characters per dialog line
 
@@ -102,25 +104,34 @@ class Printer(object):
     """Prints report lines to the pyRevit output window. 'IDs 1; 2; 3' become
     clickable links (output.linkify) that select the elements in Revit, in
     batches of LINK_BATCH IDs; the text of a link stays the IDs separated by
-    '; ' (can be copied to Select by ID). Without an output window, or when a
-    link cannot be made, the IDs are printed as text."""
+    '; ' (can be copied to Select by ID). Only the first LINK_LIMIT IDs of a
+    line are clickable, the rest is printed as text with their number (a link
+    is about 6x longer than the text, thousands of links slow the window down).
+    Without an output window, or when a link cannot be made, the IDs are
+    printed as text. text(line) prints a line without links."""
 
-    def __init__(self, output=None, DB=None, batch=LINK_BATCH):
+    def __init__(self, output=None, DB=None, batch=LINK_BATCH, limit=LINK_LIMIT):
         self.output = output
         self.DB = DB
         self.batch = batch
+        self.limit = limit
 
     def _links(self, match):
         ids = [int(text) for text in match.group(1).split("; ")]
+        clickable = ids[:self.limit]
+        rest = ids[self.limit:]
         parts = []
-        for start in range(0, len(ids), self.batch):
-            chunk = ids[start:start + self.batch]
+        for start in range(0, len(clickable), self.batch):
+            chunk = clickable[start:start + self.batch]
             title = ids_text(chunk)
             try:
                 parts.append(self.output.linkify([self.DB.ElementId(i) for i in chunk], title))
             except Exception:
                 parts.append(title)
-        return "IDs " + "; ".join(parts)
+        text = "IDs " + "; ".join(parts)
+        if rest:
+            text += "; {} (first {} IDs clickable, {} more as text)".format(ids_text(rest), len(clickable), len(rest))
+        return text
 
     def format(self, line):
         if self.output is None or self.DB is None:
@@ -129,6 +140,10 @@ class Printer(object):
 
     def __call__(self, line):
         print(self.format(line))
+
+    def text(self, line):
+        """Print without links (e.g. views and annotations - not model elements)."""
+        print(line)
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +162,9 @@ class TxResult(object):
         self.warnings = []   # [(text, [ids])] warnings posted by Revit
         self.first = None    # TxResult of the first attempt when this is the second attempt
         self.refused = {}    # {id: reason} edited elements left out of the second attempt
-        self.dependent = []  # [(id, Revit error)] reported elements that the command does not edit
+        self.dependent = []  # [(id, text)] reported elements that the command does not edit
+        self.own_count = 0   # number of edited elements (run_with_retry)
+        self.no_retry = None  # why there was no second attempt after a refused commit
 
     @property
     def outcome(self):
@@ -158,6 +175,11 @@ class TxResult(object):
     @property
     def committed(self):
         return self.outcome == "committed" and self.exception is None
+
+    @property
+    def all_refused(self):
+        """The second attempt left out every edited element: committed, but nothing changed."""
+        return self.first is not None and self.own_count > 0 and len(self.refused) >= self.own_count
 
     @property
     def rolled_back(self):
@@ -190,6 +212,8 @@ class TxResult(object):
         else:
             lines = ["NOTHING WAS CHANGED: Revit did not commit '{}' (status {}).".format(
                 self.name, status_name(self.status))]
+        if self.no_retry:
+            lines.append(self.no_retry)
         lines.extend(self.error_lines())
         if self.exception is not None:
             lines.append("  Script error: {}".format(self.exception))
@@ -203,8 +227,13 @@ class TxResult(object):
         """After a committed second attempt: what happened in the first one."""
         if not self.committed or self.first is None:
             return []
-        lines = ["SECOND ATTEMPT: Revit refused the first attempt; the change was saved without the {} "
-                 "elements it reported (listed as NOT changed / NOT written).".format(len(self.refused))]
+        if self.all_refused:
+            lines = ["NOTHING WAS CHANGED: Revit refused the change because of all {} edited elements (listed as "
+                     "NOT changed / NOT written); the second attempt without them had nothing to save.".format(
+                         len(self.refused))]
+        else:
+            lines = ["SECOND ATTEMPT: Revit refused the first attempt; the change was saved without the {} "
+                     "elements it reported (listed as NOT changed / NOT written).".format(len(self.refused))]
         lines.append("  First attempt - Revit errors:")
         lines.extend(self.first.error_lines("    "))
         lines.extend(self.dependent_lines())
@@ -293,39 +322,87 @@ def run_transaction(DB, doc, name, action, temporary=False):
     return result
 
 
-def run_with_retry(DB, doc, name, attempt, own_ids):
+NO_RETRY_NO_IDS = "NO SECOND ATTEMPT: the Revit error names no element, so the same change would fail again."
+NO_RETRY_DEPENDENT = ("NO SECOND ATTEMPT: the Revit error names only elements this command does not edit - "
+                      "deselect their host elements or make them editable, then run again.")
+
+
+def dependent_owners(own, reported_ids):
+    """{reported id: [edited ids]} - the edited elements (own = {id: element})
+    whose dependent elements Revit reported. Dependent elements are those that
+    Element.GetDependentElements returns (deleted together with the element):
+    e.g. the runs and landings of a stair, the doors in a wall, the instances
+    of a type."""
+    wanted = set(reported_ids)
+    owners = {}
+    if not wanted:
+        return owners
+    for eid in sorted(own):
+        try:
+            children = own[eid].GetDependentElements(None)
+        except Exception:
+            continue
+        for child in children:
+            cid = id_value(child)
+            if cid in wanted and cid != eid:
+                owners.setdefault(cid, []).append(eid)
+    return owners
+
+
+def run_with_retry(DB, doc, name, attempt, own_elements):
     """Run attempt(excluded) in a transaction; excluded = {id: reason} of the
     edited elements to leave out (empty in the first attempt). attempt must
-    start from a clean state, it may be called twice.
+    start from a clean state, it may be called twice. own_elements = the
+    elements that attempt may change.
 
-    When Revit refuses the commit and its errors name some of own_ids, the
-    transaction is repeated ONCE without them (second attempt). Elements in the
-    errors that are not in own_ids (dependent elements) are listed in
-    TxResult.dependent. There is no second attempt after a script error, a
-    Pending status, errors without own IDs (the same attempt would fail again)
-    or when no own element would be left. If the second attempt fails too,
-    nothing is changed.
+    When Revit refuses the commit, the transaction is repeated ONCE (second
+    attempt) without the edited elements that its errors name, and without
+    the edited elements whose dependent elements they name (the dependent
+    elements are looked up after the first attempt was rolled back, i.e. on
+    the unchanged model, and only when needed). All reported elements that the
+    command does not edit are listed in TxResult.dependent. The second
+    attempt runs also when no edited element is left (it saves nothing, the
+    result has all_refused). There is no second attempt after a script error,
+    a Pending status, or when no edited element can be left out - then
+    TxResult.no_retry says why. If the second attempt fails too, nothing is
+    changed.
     """
     first = run_transaction(DB, doc, name, lambda: attempt({}))
     if first.committed or first.exception is not None or first.outcome == "pending":
         return first
-    own = set(own_ids)
+    own = {}
+    for element in own_elements:
+        own.setdefault(id_value(element.Id), element)
     refused = {}
-    dependent = []
+    reported = []  # [(id, Revit error)] elements in the errors that the command does not edit
     for text, ids in first.errors:
         for eid in ids:
             if eid in own:
                 if eid not in refused:
                     refused[eid] = "refused by Revit at commit: {}".format(text)
-            elif (eid, text) not in dependent:
-                dependent.append((eid, text))
+            elif (eid, text) not in reported:
+                reported.append((eid, text))
+    owners = dependent_owners(own, [eid for eid, _text in reported])
+    dependent = []
+    for eid, text in reported:
+        hosts = owners.get(eid, [])
+        for host in hosts:
+            if host not in refused:
+                refused[host] = "refused by Revit at commit - its dependent element IDs {}: {}".format(eid, text)
+        if hosts:
+            dependent.append((eid, "{} - belongs to edited elements IDs {} (left out)".format(text, ids_text(hosts))))
+        else:
+            dependent.append((eid, "{} - does not belong to any edited element".format(text)))
     first.dependent = dependent
-    if not refused or len(refused) >= len(own):
+    first.own_count = len(own)
+    if not refused:
+        first.no_retry = NO_RETRY_DEPENDENT if reported else NO_RETRY_NO_IDS
         return first
     second = run_transaction(DB, doc, name, lambda: attempt(dict(refused)))
     second.first = first
     second.refused = refused
     second.dependent = dependent
+    second.own_count = len(own)
     return second
 
 
@@ -577,7 +654,7 @@ def change_levels(DB, doc, elements, steps, tx_name):
 
     if not todo:
         return None, skipped
-    return run_with_retry(DB, doc, tx_name, attempt, [id_value(e.Id) for e in todo]), skipped
+    return run_with_retry(DB, doc, tx_name, attempt, todo), skipped
 
 
 def level_report(kind, steps, tx, skipped, ignored=(), ignored_text="not selected type"):
@@ -588,15 +665,20 @@ def level_report(kind, steps, tx, skipped, ignored=(), ignored_text="not selecte
     if tx is not None and not tx.committed:
         failure = tx.failure_lines()
         summary.append(failure[0])
+        if tx.no_retry:
+            summary.append(tx.no_retry)
         details.extend(failure)
     elif tx is None:
         summary.append("NOTHING WAS CHANGED: no selected {} can be edited.".format(kind))
     else:
-        if tx.first is not None:
+        if tx.all_refused:
+            summary.append("NOTHING WAS CHANGED: Revit refused all {} {} at commit.".format(len(tx.refused), kind))
+            details.extend(tx.retry_lines())
+        elif tx.first is not None:
             summary.append("SECOND ATTEMPT: Revit refused {} {} - they were left out, the others were saved.".format(
                 len(tx.refused), kind))
             details.extend(tx.retry_lines())
-        for step in steps:
+        for step in ([] if tx.all_refused else steps):
             parts = ["{} changed".format(len(step.changed))]
             if step.unchanged:
                 parts.append("{} already there".format(len(step.unchanged)))
@@ -670,8 +752,11 @@ class Write(object):
 class WritePlan(object):
     """Planned writes of one value (text parameter), with everything that is not written."""
 
-    def __init__(self, param_name):
+    def __init__(self, param_name, headline=None):
         self.param_name = param_name
+        # headline: not None = every change of this plan is shown in the main message of the
+        # confirmation, above the list of changes (e.g. the GPS location); the text is a note to it
+        self.headline = headline
         self.writes = []      # [Write] fill or overwrite
         self.unchanged = []   # ids with the same value already
         self.skipped = []     # [(id, reason)] not written, known before the transaction
@@ -772,13 +857,13 @@ def execute_plans(DB, doc, plans, tx_name, choose, show=None):
             return None, True
     if not any(plan.writes for plan in plans):
         return None, False
-    own_ids = [write.id for plan in plans for write in plan.writes]
+    own_elements = [write.element for plan in plans for write in plan.writes]
 
     def attempt(excluded):
         for plan in plans:
             plan.apply(excluded)
 
-    return run_with_retry(DB, doc, tx_name, attempt, own_ids), False
+    return run_with_retry(DB, doc, tx_name, attempt, own_elements), False
 
 
 def plans_report_lines(plans, tx, cancelled):
@@ -839,25 +924,49 @@ def _short(value, width=60):
     return value
 
 
+def headline_lines(plans):
+    """Changes of the plans with a headline (e.g. the GPS location) for the main
+    message of the confirmation - never hidden in the list of changes."""
+    lines = []
+    for plan in plans:
+        if plan.headline is None:
+            continue
+        for write in plan.writes:
+            if write.kind == "overwrite":
+                lines.append("{}: '{}' -> '{}' - Overwrite all changes it, Fill only keeps it.".format(
+                    plan.param_name, write.old, write.new))
+            else:
+                lines.append("{}: not set -> '{}' - set with either write option.".format(plan.param_name, write.new))
+            if plan.headline:
+                lines.append("  " + plan.headline)
+    return lines
+
+
 def overwrite_question(plans, limit=12):
     """(message, details) of the one confirmation before existing values are
-    overwritten, or None when nothing would be overwritten."""
+    overwritten, or None when nothing would be overwritten. The changes of
+    plans with a headline are in the message, the others in the details."""
     combos = overwrite_combinations(plans)
     if not combos:
         return None
     total = sum(len(combo[3]) for combo in combos)
     old_values = len(set((combo[0], combo[1]) for combo in combos))
-    message = "{} existing values will be OVERWRITTEN ({} different old values).".format(total, old_values)
-    details = ["Rarest first (manual values are usually at the top):"]
-    for name, old, new, ids in combos[:limit]:
+    message = headline_lines(plans)
+    message.append("{} existing values will be OVERWRITTEN ({} different old values).".format(total, old_values))
+    headline_names = set(plan.param_name for plan in plans if plan.headline is not None)
+    listed = [combo for combo in combos if combo[0] not in headline_names]
+    details = []
+    if listed:
+        details.append("Rarest first (manual values are usually at the top):")
+    for name, old, new, ids in listed[:limit]:
         details.append("{}: '{}' -> '{}' ({}x)".format(name, _short(old), _short(new), len(ids)))
-    if len(combos) > limit:
+    if len(listed) > limit:
         details.append("... and {} more combinations - full list with IDs in the output window".format(
-            len(combos) - limit))
-    fills = sum(len(p.fills) for p in plans)
+            len(listed) - limit))
+    fills = sum(len(p.fills) for p in plans if p.headline is None)
     if fills:
         details.append("{} empty values will be filled with either write option.".format(fills))
-    return message, "\n".join(details)
+    return "\n".join(message), "\n".join(details)
 
 
 def plan_preview_lines(plans):

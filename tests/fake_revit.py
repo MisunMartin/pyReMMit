@@ -436,7 +436,12 @@ class Element(object):
         self.level_bip = None
         self._level_id = ElementId.InvalidElementId
         self.bbox_fn = None
+        self.dependent_ids = []  # ids returned by GetDependentElements (e.g. doors in a wall)
         doc.add(self, journal)
+
+    def GetDependentElements(self, element_filter):
+        """Elements deleted together with this element (filter None = all)."""
+        return [ElementId(i) for i in self.dependent_ids]
 
     def add_param(self, param, bip=None):
         param.owner = self
@@ -516,6 +521,11 @@ class Stairs(Element):
 
     def GetStairsSupports(self):
         return list(self.supports)
+
+    def GetDependentElements(self, element_filter):
+        """Runs, landings and supports belong to the stair (and other dependent elements)."""
+        ids = [i.Value for i in self.runs + self.landings + self.supports] + list(self.dependent_ids)
+        return [ElementId(i) for i in ids]
 
 
 class Room(Element):
@@ -1056,6 +1066,7 @@ class RevitHost(object):
 class Forms(object):
     def __init__(self):
         self.alerts = []      # [(title, message + sub message)]
+        self.messages = []    # main message of each alert (without the sub message)
         self.options = []     # options (command links) of each alert, None = buttons
         self.answers = []     # answers for yes/no alerts and options, default True (= first option);
         #                       for options also False (dialog closed), an index or the option text
@@ -1066,6 +1077,7 @@ class Forms(object):
     def alert(self, msg, title=None, sub_msg=None, yes=False, no=False, options=None, exitscript=False,
               **kwargs):
         self.alerts.append((title, msg + ("\n" + sub_msg if sub_msg else "")))
+        self.messages.append(msg)
         self.options.append(list(options) if options else None)
         if options:
             answer = self.answers.pop(0) if self.answers else True
@@ -1258,6 +1270,10 @@ class World(object):
     def fail_next_commit(self, text="Can't edit the element, it is owned by colleague", ids=(),
                          severity=None):
         self.doc.commit_failures.append([(severity or FailureSeverity.Error, text, list(ids))])
+
+    def add_dependent(self, owner, element):
+        """element belongs to owner (owner.GetDependentElements returns it)."""
+        owner.dependent_ids.append(element.Id.Value)
 
     def refuse_on_commit(self, element, text="Can't edit the element, it is owned by colleague", report_ids=None):
         """Revit refuses every commit that changes this element (e.g. it was borrowed

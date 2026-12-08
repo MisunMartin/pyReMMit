@@ -352,6 +352,49 @@ class ChangeLevelTests(unittest.TestCase):
             self.assertIn(element.Id.Value, linked_ids(world))
         self.each(check)
 
+    def test_k2_2_dependent_element_leaves_out_its_owner(self):
+        """5 selected elements, the Revit error names only a dependent element of one of
+        them (e.g. a stair run borrowed by a colleague): the second attempt changes the
+        other 4, the owner is listed with the dependent element."""
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            elements = [make_level_element(world, cfg, l1, 0.5, top_level=l2) for _ in range(5)]
+            child = fr.Element(world.doc, "dependent", category=world.category("StairsRuns"))
+            if cfg.name == "stairs":
+                elements[0].runs = [child.Id]
+            else:
+                world.add_dependent(elements[0], child)
+            world.refuse_on_commit(elements[0], "Can't edit the element, it is owned by colleague",
+                                   report_ids=[child.Id.Value])
+            world.select(*elements)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            changed = [e for e in elements if e.get_Parameter(cfg.level_bip).AsElementId() == l2.Id]
+            self.assertEqual(changed, elements[1:])
+            self.assertIn("SECOND ATTEMPT", alert_text(world))
+            self.assertRegex(out, r"its dependent element IDs {}[^\n]*IDs {}".format(
+                child.Id.Value, elements[0].Id.Value))
+            self.assertRegex(out, r"belongs to edited elements IDs {} \(left out\)[^\n]*IDs {}".format(
+                elements[0].Id.Value, child.Id.Value))
+        self.each(check)
+
+    def test_k2_2_no_second_attempt_is_said_when_owner_unknown(self):
+        def check(cfg):
+            world, l1, l2 = level_world(cfg)
+            first = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            second = make_level_element(world, cfg, l1, 0.5, top_level=l2)
+            world.refuse_on_commit(first, "Hosted element is owned by colleague", report_ids=[999999])
+            world.select(first, second)
+            choose(world, cfg, "2NP")
+            out = run(world, cfg.path)
+            self.assertEqual(second.get_Parameter(cfg.level_bip).AsElementId(), l1.Id)
+            dialog = world.forms.alerts[-1][1]
+            self.assertLessEqual(len(dialog.splitlines()), 5)
+            self.assertIn("NO SECOND ATTEMPT", dialog)
+            self.assertIn("deselect", dialog)
+            self.assertRegex(out, r"does not belong to any edited element \(1\): IDs 999999")
+        self.each(check)
+
 
 # ---------------------------------------------------------------------------
 # Assign Storey and Level Stair Runs (PY-07, PY-04)
@@ -461,6 +504,27 @@ class AssignStoreyTests(unittest.TestCase):
         self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
         self.assertIn("SECOND ATTEMPT", out)
         self.assertRegex(out, r"NOT written:\n\s+refused by Revit at commit[^\n]*IDs {}".format(empty.Id.Value))
+
+    def test_k2_2_hosted_element_leaves_out_its_host(self):
+        """The error names a door in a written wall (the button does not write the door)."""
+        world, manual, empty, no_level, a_type = storey_world()
+        door = fr.Element(world.doc, "door", category=world.category("Doors"))
+        world.add_dependent(empty, door)
+        world.refuse_on_commit(empty, "Can't edit the element, it is owned by colleague", report_ids=[door.Id.Value])
+        out = run(world, ASSIGN_STOREY)
+        self.assertEqual(manual.LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+        self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
+        self.assertIn("SECOND ATTEMPT", out)
+        self.assertRegex(out, r"NOT written:\n\s+refused by Revit at commit - its dependent element IDs {}[^\n]*"
+                              r"IDs {}".format(door.Id.Value, empty.Id.Value))
+
+    def test_k2_2_no_second_attempt_is_said(self):
+        world, manual, empty, no_level, a_type = storey_world()
+        world.fail_next_commit(ids=[999999])
+        out = run(world, ASSIGN_STOREY)
+        self.assertIn("NOTHING WAS CHANGED", out)
+        self.assertIn("NO SECOND ATTEMPT", out)
+        self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
 
 
 def stairs_world():
@@ -661,6 +725,26 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(world.links[0][1], safe.ids_text(ids[:50]))
         self.assertEqual(line, "Walls (120): IDs " + safe.ids_text(ids))  # fake link text = its title
         self.assertEqual(safe.Printer().format("IDs 1; 2"), "IDs 1; 2")  # no output window: plain text
+
+    def test_k2_5_printer_links_only_first_1000_ids(self):
+        safe = self.lib()
+        world = fr.World()
+        ids = list(range(100001, 101201))  # 1200 IDs
+        line = safe.Printer(fr.Output(), fr).format("Walls (1200): IDs " + safe.ids_text(ids))
+        self.assertEqual(len(linked_ids(world)), 1000)
+        self.assertEqual(linked_ids(world), ids[:1000])
+        self.assertIn(safe.ids_text(ids[1000:]), line)  # the rest as text, copyable to Select by ID
+        self.assertIn("(first 1000 IDs clickable, 200 more as text)", line)
+
+    def test_k2_2_dependent_owners(self):
+        safe = self.lib()
+        world = fr.World()
+        wall = fr.Wall(world.doc, "wall")
+        door = fr.Element(world.doc, "door")
+        world.add_dependent(wall, door)
+        other = fr.Wall(world.doc, "other")
+        owners = safe.dependent_owners({wall.Id.Value: wall, other.Id.Value: other}, [door.Id.Value, 999999])
+        self.assertEqual(owners, {door.Id.Value: [wall.Id.Value]})
 
     def test_p9_3_dialog_text_is_short(self):
         safe = self.lib()
