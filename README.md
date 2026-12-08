@@ -69,8 +69,8 @@ The buttons that change the model use the shared library `lib/remmit_safe_edit.p
   in that case too.
 - When Revit refuses a changed host when saving (a wall, a ceiling, a toposolid), its changed parts (doors,
   windows, curtain panels, light fixtures, hosted elements) are not written either; each is listed with its ID and
-  the reason `it belongs to element IDs …`. For a refused level or type, the elements on the level and the
-  instances of the type are not left out.
+  the reason `it belongs to element IDs …`. For a refused changed level or type, the elements on the level and
+  the instances of the type are not left out.
 
 ## Automated tests (no Revit needed)
 
