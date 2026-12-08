@@ -16,23 +16,33 @@ The buttons that change the model use the shared library `lib/remmit_safe_edit.p
   button repeats the change once, automatically, without the elements that Revit reported in the error
   (`SECOND ATTEMPT`). So the other elements are changed only in the second attempt; the left-out elements are
   listed with their ID and the Revit error (`refused by Revit at commit: …`). Elements in the error that the button
-  does not change are listed separately (`dependent elements`). If such an element belongs to a changed element
-  (according to `Element.GetDependentElements`, e.g. a stair run, a door in a wall, an instance of a type), the
-  second attempt leaves out that changed element too (`refused by Revit at commit - its dependent element IDs …`).
-  The dependent elements are looked up only after the first attempt was rolled back, on the unchanged model, and
-  only when the error names them. If the error names neither a changed element nor an element that belongs to one,
-  there is no second attempt and the output says so (`NO SECOND ATTEMPT: … deselect their host elements or make
-  them editable, then run again`). If Revit refuses all changed elements, the second attempt saves nothing
-  (`NOTHING WAS CHANGED: Revit refused the change because of all N edited elements`). If the second attempt fails
-  too, nothing is changed (`NOTHING WAS CHANGED`),
+  does not change are listed separately (`dependent elements, parents`). For each of them the button checks both
+  directions: it belongs to a changed element – its type, host (a door in a wall), stair (a run), nested family or
+  sketch owner (`refused by Revit at commit - its dependent element IDs …`) – or a changed element belongs to it –
+  `GetDependentElements` of the reported element, e.g. a changed run of a reported stair (`… - it belongs to
+  element IDs …`). The second attempt leaves out such related changed elements too. The lookup starts from the
+  reported elements (there are few of them), after the first attempt was rolled back, on the unchanged model. Only
+  an element that neither direction explains is searched for among the dependent elements of all changed elements;
+  with more than 500 changed elements the output prints the progress (`Looking up the dependent elements of N
+  edited elements …`, `… N of N edited elements checked`). Elements of the error that are not in the local model
+  are not looked up (they stay listed). If the error names neither a changed nor a related element, there is no
+  second attempt and the output says so (`NO SECOND ATTEMPT: …`) with advice: for buttons that work on the
+  selection `deselect their host elements or make them editable, then run again`, for buttons that work on the
+  whole model (Level Stair Runs & Landings) `Reload Latest or ask the colleague to relinquish them, then run
+  again`. If Revit refuses all changed elements, the second attempt saves nothing (`NOTHING WAS CHANGED: Revit
+  refused the change because of all N edited elements`). If the second attempt fails too, nothing is changed
+  (`NOTHING WAS CHANGED`),
 - existing (manual) values are overwritten only after one confirmation with three options: `Overwrite all`,
   `Fill only empty values, keep existing` (only empty values are filled; the kept values are listed under `Check:`
   with their ID) and `Cancel - change nothing`. The dialog shows the changes rarest first (manual values are at the
   top) and the number of different old values; the full list with IDs is printed before the question,
 - the result dialog has at most 5 lines, the details are in the output window. IDs in the output are clickable
   (they select the elements in Revit, 50 per link) and separated by `; ` – they can be copied to Manage → Select
-  by ID. At most the first 1000 IDs of a line are clickable, the others are printed as text with their number
-  (`first 1000 IDs clickable, N more as text`),
+  by ID. At most 1000 IDs of one run of a button are clickable; lines about problems (`NOT written`, `NOT changed`,
+  skipped elements, Revit errors, `dependent elements`) may have 500 more, so they stay clickable also after a long
+  list of overwrites. Further IDs are printed as text with their number (`first N IDs clickable, M more as text`,
+  or `as text - limit of clickable IDs in this output reached`). The list of planned overwrites before the
+  question is text only (`Planned overwrites … (IDs as text)`),
 - Change Level changes all level constraints of one element in one SubTransaction and checks afterwards that the
   element kept its absolute elevation (`Level.ProjectElevation` + offset, and the bounding box); otherwise the
   element is rolled back and reported. Selected elements of another kind (e.g. walls for Floors Level) are listed
@@ -139,5 +149,19 @@ After a code change run pyRevit → Reload first.
    belong to the selected ones, the dialog says `NO SECOND ATTEMPT: … deselect their host elements or make them
    editable, then run again` and nothing is changed.
 6. **Many IDs:** with more than 1000 overwritten elements (e.g. **Assign Storey** with **Overwrite all** on many
-   walls) the line `Overwritten values` has 1000 clickable IDs followed by `(first 1000 IDs clickable, N more as
-   text)`; the output window stays responsive.
+   walls) the list `Planned overwrites … (IDs as text)` before the question has no links. After writing, the whole
+   output has at most 1000 clickable IDs, the others are text (`first N IDs clickable, M more as text` or `as text -
+   limit of clickable IDs in this output reached`); the output window stays responsive. If a borrowed element is
+   among them, its line under `Skipped (not written):` or `NOT written:` still has clickable IDs.
+7. **Reported stair (Level Stair Runs & Landings, copies A and B):** in copy B change stair 1 itself (not a run)
+   and Synchronize without relinquishing. In copy A, without Reload Latest, run **Level Stair Runs & Landings**
+   (the runs have a value other than the level, so they are changed). Expected: if Revit names the stair in the
+   error, the runs and landings of stair 1 are listed under `NOT written:` with `it belongs to element IDs <stair>`,
+   the stair is listed under `dependent elements, parents` with `edited elements IDs … belong to it (left out)`,
+   the other stairs are written and the dialog starts with `SECOND ATTEMPT`. If Revit names an element that is not
+   related to the stairs, the output says `NO SECOND ATTEMPT: … Reload Latest or ask the colleague to relinquish
+   them, then run again` (not `deselect`).
+8. **Long lookup (large model, if it happens):** when Revit names, with more than 500 changed elements, an element
+   that is not a type, host, stair or parent of the changed elements, the output prints `Looking up the dependent
+   elements of N edited elements …` and `… N of N edited elements checked` before the second attempt; note how
+   long it takes.

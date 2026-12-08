@@ -61,7 +61,8 @@ def main():
             safe.plan_value(DB, doc, plan, comp, label, comp.LookupParameter(PARAM_NAME), level_name)
 
     show = safe.Printer(script.get_output(), DB)
-    tx, cancelled = safe.execute_plans(DB, doc, [plan], TITLE, choose=ask, show=show)
+    # Whole model (no selection): the advice after a refused commit is Reload Latest / relinquish
+    tx, cancelled = safe.execute_plans(DB, doc, [plan], TITLE, choose=ask, show=show, whole_model=True)
 
     show("Stair Runs, Landings and Supports:")
     for line in safe.plans_report_lines([plan], tx, cancelled):

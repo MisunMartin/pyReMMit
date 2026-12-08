@@ -526,6 +526,57 @@ class AssignStoreyTests(unittest.TestCase):
         self.assertIn("NO SECOND ATTEMPT", out)
         self.assertIsNone(empty.LookupParameter("IfcSpatialContainer").AsString())
 
+    def count_dependent_calls(self, world):
+        """Run Assign Storey and count GetDependentElements calls."""
+        calls = []
+        original = fr.Element.GetDependentElements
+
+        def counting(element, element_filter):
+            calls.append(element.Id.Value)
+            return original(element, element_filter)
+        fr.Element.GetDependentElements = counting
+        try:
+            out = run(world, ASSIGN_STOREY)
+        finally:
+            fr.Element.GetDependentElements = original
+        return out, calls
+
+    def many_walls(self, world, count):
+        walls = world.categories["Walls"]
+        level = [e for e in world.doc.all_elements() if isinstance(e, fr.Level)][0]
+        return [storey_wall(world, walls, level, None) for _ in range(count)]
+
+    def test_k3_4_lookup_starts_from_the_reported_element(self):
+        """300 written walls, the error names a door hosted in one of them: the owner is
+        found from the door (Host), not by asking every wall for its dependent elements."""
+        world, manual, empty, no_level, a_type = storey_world()
+        walls = self.many_walls(world, 300)
+        door = fr.Element(world.doc, "door", category=world.category("Doors"))
+        door.Host = walls[0]
+        world.refuse_on_commit(walls[0], "Door is owned by colleague", report_ids=[door.Id.Value])
+        world.select(*walls)
+        out, calls = self.count_dependent_calls(world)
+        self.assertEqual(calls, [door.Id.Value])
+        self.assertIsNone(walls[0].LookupParameter("IfcSpatialContainer").AsString())
+        self.assertEqual(walls[1].LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+        self.assertRegex(out, r"its dependent element IDs {}[^\n]*IDs {}".format(door.Id.Value, walls[0].Id.Value))
+
+    def test_k3_4_long_lookup_prints_its_progress(self):
+        """The reported element is found only among the dependent elements of the written
+        walls (no Host, type or stair): with many walls the output says what is going on."""
+        world, manual, empty, no_level, a_type = storey_world()
+        walls = self.many_walls(world, 600)
+        child = fr.Element(world.doc, "dependent")
+        world.add_dependent(walls[5], child)
+        world.refuse_on_commit(walls[5], "Element is owned by colleague", report_ids=[child.Id.Value])
+        world.select(*walls)
+        out = run(world, ASSIGN_STOREY)
+        self.assertRegex(out, r"Looking up the dependent elements of 600 edited elements \(Revit error IDs {}\)".format(
+            child.Id.Value))
+        self.assertIn("600 of 600 edited elements checked", out)
+        self.assertIsNone(walls[5].LookupParameter("IfcSpatialContainer").AsString())
+        self.assertEqual(walls[6].LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+
 
 def stairs_world():
     world = fr.World()
@@ -568,6 +619,37 @@ class StairRunsTests(unittest.TestCase):
         self.assertIn("NOTHING WAS CHANGED", out)
         self.assertNotIn("Successfully", out)
         self.assertEqual(run_old.LookupParameter("IfcSpatialContainer").AsString(), "OLD")
+
+    def test_k3_3_error_names_the_parent_stair(self):
+        """The error names the stair of a written run (the button writes only runs):
+        the run is left out, the run of another stair is written."""
+        world, run_old, landing, lonely = stairs_world()
+        stair = [e for e in world.doc.all_elements() if isinstance(e, fr.Stairs) and e.runs][0]
+        stair2 = fr.Stairs(world.doc, "stair2", category=world.categories["Stairs"])
+        stair2.add_param(fr.Parameter(world.doc, "Base Level", stair.get_Parameter(BIP.STAIRS_BASE_LEVEL_PARAM)
+                                      .AsElementId()), BIP.STAIRS_BASE_LEVEL_PARAM)
+        run2 = fr.Element(world.doc, "run2", category=world.categories["StairsRuns"])
+        run2.add_param(fr.Parameter(world.doc, "IfcSpatialContainer", None))
+        stair2.runs = [run2.Id]
+        world.refuse_on_commit(run_old, "Stair is owned by colleague", report_ids=[stair.Id.Value])
+        world.forms.answers = [True]
+        out = run(world, STAIR_RUNS)
+        self.assertEqual(run2.LookupParameter("IfcSpatialContainer").AsString(), "1NP")
+        self.assertEqual(run_old.LookupParameter("IfcSpatialContainer").AsString(), "OLD")
+        self.assertIn("SECOND ATTEMPT", out)
+        self.assertRegex(out, r"it belongs to element IDs {}[^\n]*IDs {}".format(stair.Id.Value, run_old.Id.Value))
+        self.assertRegex(out, r"edited elements IDs {} belong to it \(left out\)[^\n]*IDs {}".format(
+            run_old.Id.Value, stair.Id.Value))
+
+    def test_k3_3_whole_model_advice(self):
+        """Level Stair Runs works on the whole model: no 'deselect' advice."""
+        world, run_old, landing, lonely = stairs_world()
+        world.refuse_on_commit(run_old, "Hosted element is owned by colleague", report_ids=[999999])
+        world.forms.answers = [True]
+        out = run(world, STAIR_RUNS)
+        self.assertIn("NO SECOND ATTEMPT", out)
+        self.assertIn("Reload Latest or ask the colleague to relinquish them, then run again", out)
+        self.assertNotIn("deselect", out)
 
 
 # ---------------------------------------------------------------------------
@@ -736,15 +818,41 @@ class LibraryTests(unittest.TestCase):
         self.assertIn(safe.ids_text(ids[1000:]), line)  # the rest as text, copyable to Select by ID
         self.assertIn("(first 1000 IDs clickable, 200 more as text)", line)
 
-    def test_k2_2_dependent_owners(self):
+    def test_k3_3_related_edited_both_directions(self):
+        """child: the reported door belongs to an edited wall (Host) or is found among the
+        dependent elements of an edited wall; parent: the reported stair contains an edited
+        run; an element that is not in the model is skipped."""
         safe = self.lib()
         world = fr.World()
-        wall = fr.Wall(world.doc, "wall")
-        door = fr.Element(world.doc, "door")
-        world.add_dependent(wall, door)
-        other = fr.Wall(world.doc, "other")
-        owners = safe.dependent_owners({wall.Id.Value: wall, other.Id.Value: other}, [door.Id.Value, 999999])
-        self.assertEqual(owners, {door.Id.Value: [wall.Id.Value]})
+        doc = world.doc
+        wall = fr.Wall(doc, "wall")
+        door = fr.Element(doc, "door")
+        door.Host = wall
+        wall2 = fr.Wall(doc, "wall2")
+        opening = fr.Element(doc, "opening")
+        world.add_dependent(wall2, opening)
+        stair = fr.Stairs(doc, "stair")
+        run_ = fr.Element(doc, "run")
+        stair.runs = [run_.Id]
+        own = dict((e.Id.Value, e) for e in (wall, wall2, run_))
+        found = safe.related_edited(fr, doc, own, [door.Id.Value, opening.Id.Value, stair.Id.Value, 999999])
+        self.assertEqual(found, {door.Id.Value: [(wall.Id.Value, "child")],
+                                 opening.Id.Value: [(wall2.Id.Value, "child")],
+                                 stair.Id.Value: [(run_.Id.Value, "parent")]})
+
+    def test_k3_2_link_budget_per_run(self):
+        safe = self.lib()
+        world = fr.World()
+        show = safe.Printer(fr.Output(), fr)
+        for n in range(30):  # 30 lines of 100 IDs
+            show.format("Walls (100): IDs " + safe.ids_text(range(100000 + n * 100, 100100 + n * 100)))
+        self.assertEqual(len(linked_ids(world)), 1000)
+        line = show.format("Walls (100): IDs " + safe.ids_text(range(200000, 200100)))
+        self.assertTrue(line.endswith("200099 (as text - limit of clickable IDs in this output reached)"), line)
+        self.assertEqual(len(linked_ids(world)), 1000)
+        problem = show.format(safe.ProblemLine("  NOT written (2): IDs 300001; 300002"))
+        self.assertEqual(linked_ids(world)[-2:], [300001, 300002])  # reserve for problem lines
+        self.assertEqual(problem, "  NOT written (2): IDs 300001; 300002")
 
     def test_p9_3_dialog_text_is_short(self):
         safe = self.lib()
